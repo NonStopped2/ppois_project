@@ -1,5 +1,5 @@
 #include "TelegramBot.h"
-
+#include <cstdlib>
 #include <iostream>
 #include <tgbot/tgbot.h>
 
@@ -14,6 +14,10 @@ void TelegramBot::start() {
   });
   bot.getEvents().onCommand("r", [&bot](TgBot::Message::Ptr message) {
     bot.getApi().sendMessage(message->chat->id, "Привет!");
+  });
+  bot.getEvents().onCommand("poka", [&bot](TgBot::Message::Ptr message) {
+    std::cout << "Сработала команда poka\n";
+    bot.getApi().sendMessage(message->chat->id, "Пока!");
   });
   bot.getEvents().onAnyMessage([&bot](TgBot::Message::Ptr message) {
     if (!message->photo || message->photo->empty()) {

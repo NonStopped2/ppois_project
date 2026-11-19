@@ -52,6 +52,28 @@ DocumentService для импорта страниц и генерации, за
 и узкосимвольный файловый API Tesseract/Leptonica. Для эксперимента используйте WSL.
 Core не зависит от этого ограничения.
 
+## Telegram-бот
+
+Понадобятся зависимости PDF-адаптера выше, компилятор с C++20 и Conan 2.
+Если профиля Conan ещё нет, один раз выполните `conan profile detect`.
+
+```sh
+conan install . --output-folder=build-bot --build=missing \
+  -s build_type=Release -s compiler.cppstd=20
+cmake -S . -B build-bot -DCMAKE_TOOLCHAIN_FILE=build-bot/conan_toolchain.cmake \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+  -DLECTURE2PDF_WITH_TESSERACT=ON -DLECTURE2PDF_WITH_TELEGRAM=ON
+cmake --build build-bot --target telegram_bot --parallel 2
+```
+
+Перед запуском задайте переменную окружения `TELEGRAM_BOT_TOKEN`, затем выполните
+`./build-bot/telegram_bot`. В личном чате с ботом отправьте `/new`, два фото
+и `/generate`: бот должен вернуть PDF с двумя страницами. `/cancel` закрывает
+лекцию и очищает файлы. Если отправка PDF не удалась, повторите `/generate`.
+
+В этой версии OCR работает синхронно: пока формируется PDF, бот ждёт и другие
+обновления не обрабатываются. Предобработка изображений пока не подключена.
+
 ## Автоматическая интеграционная проверка
 
 Дополнительно нужны Python 3, Pillow, Poppler и TTF-шрифт с кириллицей.

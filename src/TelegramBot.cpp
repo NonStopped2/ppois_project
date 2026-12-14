@@ -1,10 +1,10 @@
 #include "TelegramBot.h"
 #include "document/DocumentService.h"
+#include "ocr/TesseractOcrEngine.h"
 #include "pdf/TesseractPdfBackend.h"
 #include "storage/FileStorage.h"
 
 #include <allheaders.h>
-#include <tesseract/baseapi.h>
 #include <tgbot/tgbot.h>
 
 #include <cstdint>
@@ -12,15 +12,10 @@
 #include <fstream>
 #include <iostream>
 #include <map>
-#include <memory>
 #include <stdexcept>
 #include <utility>
 
 namespace {
-struct PixDeleter {
-    void operator()(PIX* image) const { pixDestroy(&image); }
-};
-
 struct LectureSession {
     explicit LectureSession(lecture2pdf::IPdfBackend& backend) : document(backend, "Лекция") {}
 
@@ -81,21 +76,8 @@ void importPhoto(const TgBot::Api& api, const TgBot::PhotoSize& photo,
 TelegramBot::TelegramBot(const std::string& token) : token_(token) {}
 
 void TelegramBot::start() {
-    tesseract::TessBaseAPI engine;
-    if (engine.Init(nullptr, "rus+eng") != 0) {
-        throw std::runtime_error("Cannot initialize rus+eng Tesseract data");
-    }
-    lecture2pdf::TesseractPdfBackend backend(engine,
-        [](const lecture2pdf::Slide& slide, tesseract::TessBaseAPI& api) {
-            std::unique_ptr<PIX, PixDeleter> image(pixRead(slide.imagePath().string().c_str()));
-            if (!image) {
-                throw std::runtime_error("Cannot decode slide");
-            }
-            api.SetImage(image.get());
-            if (api.Recognize(nullptr) != 0) {
-                throw std::runtime_error("OCR failed");
-            }
-        });
+    lecture2pdf::TesseractOcrEngine engine;
+    lecture2pdf::TesseractPdfBackend backend(engine);
     std::map<SessionKey, LectureSession> sessions;
     TgBot::Bot bot(token_);
     const auto& api = bot.getApi();

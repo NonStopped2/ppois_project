@@ -59,6 +59,7 @@ TEST_F(DocumentServiceTest, ImportsImagesAndGeneratesInEditedOrder) {
     service.rename("Lecture 2");
     service.movePage(0, 1);
     auto snapshot = service.snapshot();
+    EXPECT_EQ(service.pageCount(), snapshot.pageCount());
     EXPECT_NE(snapshot.page(0).imagePath(), b);
     EXPECT_EQ(fs::file_size(snapshot.page(0).imagePath()), fs::file_size(b));
     const auto output = service.generatePdf();
@@ -176,6 +177,7 @@ TEST_F(DocumentServiceTest, ClosedLectureRejectsOperations) {
     EXPECT_THROW(service.replacePageImage(0, b), std::logic_error);
     EXPECT_THROW(service.rename("New"), std::logic_error);
     EXPECT_THROW(service.snapshot(), std::logic_error);
+    EXPECT_THROW(service.pageCount(), std::logic_error);
     EXPECT_THROW(service.generatePdf(), std::logic_error);
 }
 

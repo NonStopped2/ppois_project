@@ -17,6 +17,7 @@ public:
         std::filesystem::path storageRoot = std::filesystem::temp_directory_path());
 
     State state() const noexcept;
+    std::size_t pageCount() const;
     Document snapshot() const;
     SlideId addPage(const std::filesystem::path& source);
     void removePage(std::size_t index);

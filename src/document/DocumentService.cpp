@@ -17,6 +17,11 @@ void DocumentService::requireCollecting() const {
     }
 }
 
+std::size_t DocumentService::pageCount() const {
+    requireCollecting();
+    return document_.pageCount();
+}
+
 Document DocumentService::snapshot() const {
     requireCollecting();
     return document_;

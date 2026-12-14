@@ -10,6 +10,7 @@
 #include <tgbot/tgbot.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -78,12 +80,34 @@ struct LectureSession {
 
     lecture2pdf::DocumentService document;
     std::filesystem::path pendingPdf;
+
+    std::string status() const {
+        return "Страниц: " + std::to_string(document.pageCount());
+    }
+
+    void invalidatePdf() {
+        if (!pendingPdf.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(pendingPdf, ignored);
+            pendingPdf.clear();
+        }
+    }
 };
 
 using SessionKey = std::pair<std::int64_t, std::int64_t>;
 
 SessionKey sessionKey(const TgBot::Message& message) {
     return {message.chat->id, message.from->id};
+}
+
+bool readPage(std::istream& input, std::size_t count, std::size_t& number) {
+    std::string argument;
+    if (!(input >> argument)) {
+        return false;
+    }
+    const auto end = argument.data() + argument.size();
+    const auto result = std::from_chars(argument.data(), end, number);
+    return result.ec == std::errc{} && result.ptr == end && number > 0 && number <= count;
 }
 
 template <typename Handler>
@@ -97,7 +121,7 @@ auto forSender(const TgBot::Api& api, Handler handler) {
         } catch (const std::exception&) {
             std::cerr << "Не удалось обработать сообщение Telegram.\n";
             try {
-                api.sendMessage(message->chat->id, "Произошла ошибка. Попробуйте ещё раз.");
+                api.sendMessage(message->chat->id, "Произошла ошибка. Проверьте лекцию через /status.");
             } catch (const std::exception&) {
                 std::cerr << "Не удалось отправить ответ в Telegram.\n";
             }
@@ -177,10 +201,21 @@ void TelegramBot::start() {
     const auto& api = bot.getApi();
     auto& events = bot.getEvents();
 
-    events.onCommand("start", forSender(api, [&](const TgBot::Message& message) {
+    const auto help = forSender(api, [&](const TgBot::Message& message) {
         api.sendMessage(message.chat->id,
-            "Создайте лекцию командой /new, пришлите фотографии и нажмите /generate. "
-            "Для отмены используйте /cancel.");
+            "Начните с /new и пришлите слайды как фото или файлы JPEG/PNG.\n"
+            "/status — количество страниц\n"
+            "/remove 2 — удалить вторую страницу\n"
+            "/move 3 1 — поставить третью страницу первой\n"
+            "/generate — получить PDF с поиском по тексту\n"
+            "/cancel — отменить лекцию");
+    });
+    events.onCommand("start", help);
+    events.onCommand("help", help);
+    events.onUnknownCommand(forSender(api, [&](const TgBot::Message& message) {
+        if (message.chat->type == TgBot::Chat::Type::Private) {
+            api.sendMessage(message.chat->id, "Неизвестная команда. Список команд — /help.");
+        }
     }));
 
     events.onCommand("r", forSender(api, [&](const TgBot::Message& message) {
@@ -192,13 +227,59 @@ void TelegramBot::start() {
     }));
 
     events.onCommand("new", forSender(api, [&](const TgBot::Message& message) {
-        const bool created = sessions.try_emplace(sessionKey(message), backend).second;
-        api.sendMessage(message.chat->id, created ? "Лекция создана. Пришлите фото слайдов."
-            : "У вас уже есть лекция. Используйте /generate или /cancel.");
+        const auto [session, created] = sessions.try_emplace(sessionKey(message), backend);
+        api.sendMessage(message.chat->id, created ? "Лекция создана. Пришлите фото или файлы JPEG/PNG."
+            : "Лекция уже открыта. " + session->second.status() + ". Добавьте слайды или выберите /cancel.");
     }));
 
-    events.onAnyMessage(forSender(api, [&](const TgBot::Message& message) {
+    events.onCommand("status", forSender(api, [&](const TgBot::Message& message) {
+        const auto session = sessions.find(sessionKey(message));
+        api.sendMessage(message.chat->id, session == sessions.end()
+            ? "Нет активной лекции. Начните с /new." : session->second.status());
+    }));
+
+    const auto editPages = [&](bool move) {
+        return forSender(api, [&, move](const TgBot::Message& message) {
+            const auto session = sessions.find(sessionKey(message));
+            if (session == sessions.end()) {
+                api.sendMessage(message.chat->id, "Нет активной лекции. Начните с /new.");
+                return;
+            }
+            auto& lecture = session->second;
+            const auto count = lecture.document.pageCount();
+            if (count == 0) {
+                api.sendMessage(message.chat->id, "В лекции пока нет страниц. Пришлите слайд.");
+                return;
+            }
+            std::istringstream input(message.text.value_or(""));
+            std::string command, extra;
+            std::size_t from = 0;
+            std::size_t to = 0;
+            input >> command;
+            if (!readPage(input, count, from) || (move && !readPage(input, count, to)) || input >> extra) {
+                const std::string usage = move ? "Используйте /move <откуда> <куда>. "
+                                               : "Используйте /remove <номер>. ";
+                api.sendMessage(message.chat->id, usage + "Нумерация с 1. " + lecture.status());
+                return;
+            }
+            if (move) {
+                lecture.document.movePage(from - 1, to - 1);
+            } else {
+                lecture.document.removePage(from - 1);
+            }
+            lecture.invalidatePdf();
+            api.sendMessage(message.chat->id, (move ? "Страница перемещена. " : "Страница удалена. ")
+                + lecture.status());
+        });
+    };
+    events.onCommand("remove", editPages(false));
+    events.onCommand("move", editPages(true));
+
+    events.onNonCommandMessage(forSender(api, [&](const TgBot::Message& message) {
         if (!message.photo && !message.document) {
+            if (message.chat->type == TgBot::Chat::Type::Private) {
+                api.sendMessage(message.chat->id, "Пришлите фото или файл JPEG/PNG. Справка — /help.");
+            }
             return;
         }
         const auto session = sessions.find(sessionKey(message));
@@ -225,18 +306,21 @@ void TelegramBot::start() {
             api.sendMessage(message.chat->id, "Фото не добавлено. Попробуйте отправить его ещё раз.");
             return;
         }
-        lecture.pendingPdf.clear();
-        api.sendMessage(message.chat->id, "Фото добавлено. Страниц: " +
-            std::to_string(lecture.document.snapshot().pageCount()));
+        lecture.invalidatePdf();
+        api.sendMessage(message.chat->id, "Фото добавлено. " + lecture.status() + ". Собрать PDF — /generate.");
     }));
 
     events.onCommand("generate", forSender(api, [&](const TgBot::Message& message) {
         const auto session = sessions.find(sessionKey(message));
-        if (session == sessions.end() || session->second.document.snapshot().pageCount() == 0) {
-            api.sendMessage(message.chat->id, "Создайте лекцию через /new и добавьте хотя бы одно фото.");
+        if (session == sessions.end()) {
+            api.sendMessage(message.chat->id, "Нет активной лекции. Начните с /new.");
             return;
         }
         auto& lecture = session->second;
+        if (lecture.document.pageCount() == 0) {
+            api.sendMessage(message.chat->id, "В лекции пока нет страниц. Пришлите слайд.");
+            return;
+        }
         if (lecture.pendingPdf.empty()) {
             try {
                 lecture.pendingPdf = lecture.document.generatePdf();
@@ -246,8 +330,15 @@ void TelegramBot::start() {
                 return;
             }
         }
-        api.sendDocument(message.chat->id,
-            TgBot::InputFile::fromFile(lecture.pendingPdf.string(), "application/pdf"));
+        try {
+            auto file = TgBot::InputFile::fromFile(lecture.pendingPdf.string(), "application/pdf");
+            file->fileName = "Lecture.pdf";
+            api.sendDocument(message.chat->id, file);
+        } catch (const std::exception&) {
+            api.sendMessage(message.chat->id,
+                "Не удалось отправить PDF. Лекция сохранена. Повторите /generate.");
+            return;
+        }
         sessions.erase(session);
     }));
 

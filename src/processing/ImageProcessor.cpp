@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +19,45 @@ constexpr int maximumLongEdge = 2400;
 constexpr int detectionLongEdge = 1000;
 
 using Corners = std::array<cv::Point2f, 4>;
+
+cv::Mat readPage(const std::filesystem::path& path) {
+    // IMREAD_UNCHANGED preserves PNG alpha but disables EXIF rotation on camera JPEGs.
+    constexpr std::array<unsigned char, 8> pngSignature{137, 80, 78, 71, 13, 10, 26, 10};
+    std::array<unsigned char, 8> signature{};
+    std::ifstream(path, std::ios::binary).read(reinterpret_cast<char*>(signature.data()), signature.size());
+    if (signature != pngSignature) {
+        return cv::imread(path.string(), cv::IMREAD_COLOR);
+    }
+
+    auto image = cv::imread(path.string(), cv::IMREAD_UNCHANGED);
+    if (image.depth() == CV_16U) {
+        image.convertTo(image, CV_8U, 1.0 / 257);
+    }
+    if (image.empty() || image.channels() == 3) {
+        return image;
+    }
+    cv::Mat page;
+    if (image.channels() == 1) {
+        cv::cvtColor(image, page, cv::COLOR_GRAY2BGR);
+        return page;
+    }
+    if (image.type() != CV_8UC4) {
+        throw std::runtime_error("Unsupported PNG pixel format");
+    }
+    // Composite onto white paper before detecting edges and recognizing text.
+    page.create(image.size(), CV_8UC3);
+    for (int y = 0; y < image.rows; ++y) {
+        const auto* source = image.ptr<cv::Vec4b>(y);
+        auto* destination = page.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < image.cols; ++x) {
+            const int alpha = source[x][3];
+            for (int channel = 0; channel < 3; ++channel) {
+                destination[x][channel] = 255 - ((255 - source[x][channel]) * alpha + 127) / 255;
+            }
+        }
+    }
+    return page;
+}
 
 int borderMargin(cv::Size size) {
     return std::max(5, std::min(size.width, size.height) / 50);
@@ -187,7 +227,7 @@ ProcessedImage ImageProcessor::process(const std::filesystem::path& path) const 
     if (!std::filesystem::is_regular_file(path)) {
         throw std::runtime_error("Image file is missing or unreadable: " + path.string());
     }
-    const cv::Mat pixels = cv::imread(path.string(), cv::IMREAD_COLOR);
+    const cv::Mat pixels = readPage(path);
     if (pixels.empty()) {
         throw std::runtime_error("Unsupported or damaged image: " + path.string());
     }

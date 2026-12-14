@@ -1,0 +1,115 @@
+# Сборка и проверка Lecture2PDF
+
+## Core: Linux, Windows, macOS
+
+Нужны Git, CMake >= 3.20, компилятор с C++17. GoogleTest v1.15.2
+подключается из установленного CMake-пакета либо скачивается на фиксированном
+коммите при первой конфигурации (нужен интернет). Tesseract для core не нужен.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --config Debug --parallel 2
+ctest --test-dir build -C Debug --output-on-failure
+```
+
+На Windows команды выполнять из Developer PowerShell с установленным Visual
+Studio Build Tools и компонентом Desktop development with C++. В Linux обычно
+достаточно пакетов build-essential, cmake, git. На macOS — Command Line Tools и CMake.
+
+Для сборки только библиотеки без загрузки GoogleTest: `-DBUILD_TESTING=OFF`.
+Для гарантированного отключения ранее включённого адаптера добавьте
+`-DLECTURE2PDF_WITH_TESSERACT=OFF` или используйте новый каталог сборки.
+
+## Предобработка OpenCV, OCR и PDF
+
+macOS:
+
+```sh
+brew install cmake pkg-config opencv tesseract tesseract-lang poppler
+```
+
+Ubuntu / Debian:
+
+```sh
+sudo apt install build-essential cmake git pkg-config libopencv-dev libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils
+```
+
+```sh
+tesseract --list-langs
+cmake -S . -B build-pdf -DLECTURE2PDF_WITH_TESSERACT=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-pdf --parallel 2
+ctest --test-dir build-pdf --output-on-failure
+./build-pdf/lecture2pdf_pdf_demo lecture.pdf slide1.jpg slide2.jpg
+```
+
+Для распознавания текста на неоднородном фоне используйте Tesseract 5.
+Бот включает локальную бинаризацию по методу Сауволы. Более ранние версии
+Tesseract могут оставить стандартный способ обработки и пропустить текст
+на серой заливке. Нужны языки rus и eng и файл pdf.ttf в tessdata. При необходимости
+задайте TESSDATA_PREFIX равным каталогу tessdata вашей установки.
+CLI использует тот же OpenCV/OCR-конвейер, что и бот, и вызывает
+DocumentService для импорта страниц и генерации. Затем CLI сохраняет отдельную
+ссылку на результат по указанному пути до очистки временного хранилища.
+
+Нативная Windows-сборка PDF-адаптера пока не настроена: он использует pkg-config
+и узкосимвольный файловый API Tesseract/Leptonica. Для эксперимента используйте WSL.
+Core не зависит от этого ограничения.
+
+## Telegram-бот
+
+Понадобятся зависимости PDF-адаптера выше, компилятор с C++20 и Conan 2.
+Если профиля Conan ещё нет, один раз выполните `conan profile detect`.
+
+```sh
+conan install . --output-folder=build-bot --build=missing \
+  -s build_type=Release -s compiler.cppstd=20
+cmake -S . -B build-bot -DCMAKE_TOOLCHAIN_FILE=build-bot/conan_toolchain.cmake \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+  -DLECTURE2PDF_WITH_TESSERACT=ON -DLECTURE2PDF_WITH_TELEGRAM=ON
+cmake --build build-bot --target telegram_bot --parallel 2
+```
+
+Перед запуском задайте переменную окружения `TELEGRAM_BOT_TOKEN`, затем выполните
+`./build-bot/telegram_bot`. В личном чате с ботом отправьте `/new`, два фото
+и `/generate`: бот должен вернуть PDF с двумя страницами. `/cancel` закрывает
+лекцию и очищает файлы. Если отправка PDF не удалась, повторите `/generate`.
+
+OCR работает синхронно. Пока формируется PDF, обработка новых обновлений ждёт.
+Предобработка и коррекция перспективы запускаются при `/generate`.
+
+## Автоматическая интеграционная проверка
+
+Дополнительно нужны Python 3, Pillow, Poppler и TTF-шрифт с кириллицей.
+Pillow устанавливайте в своём Python-окружении; в Ubuntu доступен пакет python3-pil.
+
+macOS (при наличии Pillow):
+
+```sh
+python3 tests/pdf_integration.py --binary build-pdf/lecture2pdf_pdf_demo --font '/System/Library/Fonts/Supplemental/Arial.ttf'
+```
+
+Linux:
+
+```sh
+/usr/bin/python3 tests/pdf_integration.py --binary build-pdf/lecture2pdf_pdf_demo --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+```
+
+Скрипт создаёт синтетические слайды во временном каталоге. Он проверяет русский
+и английский текст на нужных страницах, исправление перспективы, сохранение
+геометрии без чёткой рамки, поиск текста над светлой и тёмной заливкой,
+внутри неё и под ней, обратный порядок страниц, запрет перезаписи
+результата и очистку при сбое декодирования. Скрипт запускается отдельно от CTest.
+
+Для визуальной проверки откройте PDF, найдите слово, выделите и скопируйте текст.
+Автоматическая проверка не гарантирует идеального OCR или выравнивания выделения.
+
+Примеры слайдов и сценарий демонстрации описаны в [документации OCR](egor-ocr.md).
+
+## CI и фактическая проверка
+
+GitHub Actions настроен на core для Linux, Windows и macOS, а также реальный
+PDF/OCR-тест на Linux. Наличие workflow не означает, что он уже прошёл в GitHub.
+Локально проверена macOS; результаты CI нужно смотреть после отправки ветки.
+
+Каталог build и пользовательские изображения не коммитим. Примеры PDF создавайте
+в build, а не в корне репозитория. Существующий результат не перезаписывается.

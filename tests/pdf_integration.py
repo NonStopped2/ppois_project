@@ -1,0 +1,83 @@
+"""Real OCR/PDF check. Requires Pillow, rus+eng tessdata, Poppler and a Cyrillic TTF."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from slide_fixtures import write_slides
+
+
+def run(*args, success=True):
+    env = dict(os.environ, LC_ALL="C")
+    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", env=env)
+    if (result.returncode == 0) != success:
+        raise AssertionError(f"Unexpected exit code: {args}\n{result.stdout}\n{result.stderr}")
+    return result.stdout
+
+
+def assert_page_text(pdf, page, *fragments):
+    text = run("pdftotext", "-f", str(page), "-l", str(page), "-enc", "UTF-8", pdf, "-")
+    normalized = " ".join(text.casefold().split())
+    for fragment in fragments:
+        assert " ".join(fragment.casefold().split()) in normalized, text
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True)
+    parser.add_argument("--font", required=True)
+    args = parser.parse_args()
+    binary = str(Path(args.binary).resolve())
+    with tempfile.TemporaryDirectory(prefix="lecture2pdf-integration-") as folder:
+        root = Path(folder)
+        write_slides(root, args.font)
+        inputs = [str(root / name) for name in ("slide-ru.png", "slide-en.png")]
+        for filename, paths, fragments in [
+            ("normal.pdf", inputs, ["Инкапсуляция", "Composition connects objects"]),
+            ("reversed.pdf", inputs[::-1], ["Composition connects objects", "Инкапсуляция"]),
+        ]:
+            output = str(root / filename)
+            run(binary, output, *paths)
+            info = run("pdfinfo", output)
+            assert re.search(r"^Pages:\s+2\s*$", info, re.MULTILINE), info
+            for number, fragment in enumerate(fragments, 1):
+                assert_page_text(output, number, fragment)
+
+        photos = str(root / "photos.pdf")
+        run(binary, photos, str(root / "slide-angled.jpg"), str(root / "slide-low-contrast.png"))
+        assert_page_text(photos, 1, "Геометрия лекции", "Perspective correction")
+        assert_page_text(photos, 2, "Чтение при слабом контрасте", "Low contrast slide")
+        image_rows = [line.split() for line in run("pdfimages", "-list", photos).splitlines()[2:]]
+        assert len(image_rows) == 2, image_rows
+        first, second = image_rows
+        width, height = (int(value) for value in first[3:5])
+        assert 1650 <= width <= 1760 and 930 <= height <= 1050, first
+        assert first[0] == "1" and first[5] == "rgb", first
+        assert second[0] == "2" and second[3:5] == ["1800", "1000"], second
+
+        panel = str(root / "panel.pdf")
+        run(binary, panel, str(root / "slide-panel-215.jpg"), str(root / "slide-panel-35.jpg"))
+        for page in (1, 2):
+            assert_page_text(panel, page, "Lecture title", "Example slide content",
+                             "Conclusion and references")
+
+        existing = root / "normal.pdf"
+        original = existing.read_bytes()
+        run(binary, str(existing), *inputs, success=False)
+        assert existing.read_bytes() == original
+        bad = root / "bad.png"
+        bad.write_text("not an image", encoding="utf-8")
+        failed = root / "failed.pdf"
+        before = set(root.iterdir())
+        run(binary, str(failed), inputs[0], str(bad), success=False)
+        assert not failed.exists()
+        assert set(root.iterdir()) == before, "Staging directory leaked after failure"
+        run(binary, str(root / "empty.pdf"), success=False)
+    print("PASS: real PDF, rus+eng text, perspective and fallback, order, no overwrite, failure cleanup")
+
+
+if __name__ == "__main__":
+    main()

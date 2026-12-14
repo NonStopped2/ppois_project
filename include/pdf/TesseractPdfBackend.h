@@ -10,13 +10,16 @@ class TessBaseAPI;
 
 namespace lecture2pdf {
 
-// Bridge to Egor's OCR module: it initializes the engine and supplies recognize.
-// recognize must SetImage and complete Recognize for this slide on this engine.
-// Image geometry must match the image that is to appear in the PDF.
+class TesseractOcrEngine;
+
 class TesseractPdfBackend final : public IPdfBackend {
 public:
     using RecognizePage = std::function<void(const Slide&, tesseract::TessBaseAPI&)>;
 
+    // The engine supplies the processed page and its text layer together.
+    explicit TesseractPdfBackend(TesseractOcrEngine& engine);
+
+    // A custom callback must set the PDF page image and recognize it on engine.
     TesseractPdfBackend(tesseract::TessBaseAPI& engine, RecognizePage recognize);
     void write(const Document& document, const std::filesystem::path& outputPdf) override;
 

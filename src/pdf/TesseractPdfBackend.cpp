@@ -1,4 +1,5 @@
 #include "pdf/TesseractPdfBackend.h"
+#include "ocr/TesseractOcrEngine.h"
 
 #include <tesseract/baseapi.h>
 #include <tesseract/renderer.h>
@@ -7,6 +8,11 @@
 #include <utility>
 
 namespace lecture2pdf {
+
+TesseractPdfBackend::TesseractPdfBackend(TesseractOcrEngine& engine)
+    : TesseractPdfBackend(engine.engine_, [&engine](const Slide& slide, tesseract::TessBaseAPI&) {
+        engine.recognizePage(slide.imagePath());
+    }) {}
 
 TesseractPdfBackend::TesseractPdfBackend(tesseract::TessBaseAPI& engine,
                                        RecognizePage recognize)

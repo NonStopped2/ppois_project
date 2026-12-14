@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -32,14 +34,37 @@ void requestStop(int) {
     stopRequested = 1;
 }
 
+bool addressedToBot(const TgBot::Message& message, std::string_view username) {
+    if (!message.text || !message.text->starts_with('/')) {
+        return true;
+    }
+    const std::string_view text = *message.text;
+    const auto command = text.substr(0, text.find_first_of(" \t\r\n"));
+    const auto at = command.find('@');
+    if (at == std::string_view::npos) {
+        return true;
+    }
+    const auto recipient = command.substr(at + 1);
+    return std::equal(recipient.begin(), recipient.end(), username.begin(), username.end(),
+                      [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+}
+
 void pollUpdates(TgBot::Bot& bot) {
     using namespace std::chrono_literals;
     std::int32_t offset = 0;
+    std::string username;
     int backoff = 1;
     while (!stopRequested) {
         std::vector<TgBot::Update::Ptr> updates;
         int retryAfter = 0;
         try {
+            if (username.empty()) {
+                const auto me = bot.getApi().getMe();
+                if (!me || !me->username || me->username->empty()) {
+                    throw std::runtime_error("Telegram did not return the bot username");
+                }
+                username = *me->username;
+            }
             updates = bot.getApi().getUpdates(offset, 100, 10, {"message"});
             backoff = 1;
         } catch (const TgBot::TgException& error) {
@@ -68,10 +93,13 @@ void pollUpdates(TgBot::Bot& bot) {
             if (stopRequested) {
                 return;
             }
-            if (update && update->updateId >= offset) {
-                bot.getEventHandler().handleUpdate(update);
-                offset = update->updateId + 1;
+            if (!update || update->updateId < offset) {
+                continue;
             }
+            if (update->message && addressedToBot(*update->message, username)) {
+                bot.getEventHandler().handleUpdate(update);
+            }
+            offset = update->updateId + 1;
         }
     }
 }

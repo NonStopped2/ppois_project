@@ -54,7 +54,9 @@ struct TelegramApi final : TgBot::HttpClient {
     std::string makeRequest(const std::string& url, Fields fields) const override {
         const auto method = url.substr(url.rfind('/') + 1);
         Json result;
-        if (method == "getUpdates") {
+        if (method == "getMe") {
+            result = {{"id", 1000}, {"is_bot", true}, {"first_name", "Lecture"}, {"username", "LectureBot"}};
+        } else if (method == "getUpdates") {
             ++polls;
             if (polls == 2) {
                 return R"({"ok":false,"error_code":502,"description":"temporary outage"})";
@@ -107,7 +109,8 @@ struct TelegramApi final : TgBot::HttpClient {
 TEST(TelegramBot, PreservesSessionsAndRetriesFailedDeliveryAfterPollingOutage) {
     TelegramApi api;
     api.messages = {
-        command(1, "/new"), photo(1), command(2, "/new"), command(2, "/cancel"),
+        command(1, "/new@lecturebot"), photo(1), command(2, "/new"), command(2, "/cancel"),
+        command(1, "/cancel@AnotherBot"),
         message(1, {{"document", {{"file_id", "damaged"}, {"file_unique_id", "bad"}}}}),
         command(1, "/status"), command(1, "/generate"), command(1, "/generate"),
         command(1, "/status")

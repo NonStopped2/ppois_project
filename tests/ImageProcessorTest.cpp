@@ -81,3 +81,13 @@ TEST(ImageProcessor, KeepsUncertainAndClippedImagesAtTheirOriginalGeometry) {
     EXPECT_FALSE(clippedSlide.perspectiveCorrected);
     EXPECT_EQ(clippedSlide.pixels.size(), photo.size());
 }
+
+TEST(ImageProcessor, DoesNotCropALargeDrawingOnTheSlide) {
+    cv::Mat page(800, 1400, CV_8UC3, cv::Scalar::all(235));
+    cv::rectangle(page, {120, 110}, {1260, 710}, cv::Scalar::all(20), 3);
+
+    const auto image = ImageProcessor{}.process(page);
+
+    EXPECT_FALSE(image.perspectiveCorrected);
+    EXPECT_EQ(image.pixels.size(), page.size());
+}

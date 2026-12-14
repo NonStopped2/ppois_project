@@ -19,9 +19,13 @@ constexpr int detectionLongEdge = 1000;
 
 using Corners = std::array<cv::Point2f, 4>;
 
+int borderMargin(cv::Size size) {
+    return std::max(5, std::min(size.width, size.height) / 50);
+}
+
 bool isPlausibleSlide(const std::vector<cv::Point>& corners, cv::Size imageSize) {
     const int shortEdge = std::min(imageSize.width, imageSize.height);
-    const int margin = std::max(2, shortEdge / 100);
+    const int margin = borderMargin(imageSize);
     for (std::size_t index = 0; index < corners.size(); ++index) {
         const auto corner = corners[index];
         if (corner.x < margin || corner.y < margin || corner.x >= imageSize.width - margin ||
@@ -37,6 +41,31 @@ bool isPlausibleSlide(const std::vector<cv::Point>& corners, cv::Size imageSize)
         }
     }
     return true;
+}
+
+bool separatesSlideFromBackground(const cv::Mat& gray, const std::vector<cv::Point>& corners) {
+    // Sample past the blurred edge so a drawn outline with similar regions on
+    // either side does not count as a slide boundary.
+    const int offset = borderMargin(gray.size());
+    int brighterSides = 0;
+    int darkerSides = 0;
+    for (std::size_t index = 0; index < corners.size(); ++index) {
+        const cv::Point2d start = corners[index];
+        const cv::Point2d side = corners[(index + 1) % 4] - corners[index];
+        const cv::Point2d normal = cv::Point2d(-side.y, side.x) * (offset / cv::norm(side));
+        int brighterSamples = 0;
+        int darkerSamples = 0;
+        for (int sample = 2; sample <= 8; ++sample) {
+            const auto center = start + side * (sample / 10.0);
+            const int inside = gray.at<unsigned char>(cv::Point(center + normal));
+            const int outside = gray.at<unsigned char>(cv::Point(center - normal));
+            brighterSamples += inside - outside > 18;
+            darkerSamples += outside - inside > 18;
+        }
+        brighterSides += brighterSamples >= 4;
+        darkerSides += darkerSamples >= 4;
+    }
+    return brighterSides >= 3 || darkerSides >= 3;
 }
 
 std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
@@ -74,7 +103,8 @@ std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
         const double signedArea = cv::contourArea(polygon, true);
         const double area = std::abs(signedArea);
         if (area <= bestArea || area > 0.94 * imageArea ||
-            std::abs(outlineArea - area) > 0.10 * area || !isPlausibleSlide(polygon, size)) {
+            std::abs(outlineArea - area) > 0.10 * area || !isPlausibleSlide(polygon, size) ||
+            !separatesSlideFromBackground(gray, polygon)) {
             continue;
         }
 

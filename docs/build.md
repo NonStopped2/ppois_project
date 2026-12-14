@@ -1,4 +1,4 @@
-# Сборка и проверка модулей Арсения
+# Сборка и проверка Lecture2PDF
 
 ## Core: Linux, Windows, macOS
 
@@ -20,18 +20,18 @@ Studio Build Tools и компонентом Desktop development with C++. В Li
 Для гарантированного отключения ранее включённого адаптера добавьте
 `-DLECTURE2PDF_WITH_TESSERACT=OFF` или используйте новый каталог сборки.
 
-## Необязательный PDF-адаптер Tesseract
+## Предобработка OpenCV, OCR и PDF
 
 macOS:
 
 ```sh
-brew install cmake pkg-config tesseract tesseract-lang poppler
+brew install cmake pkg-config opencv tesseract tesseract-lang poppler
 ```
 
 Ubuntu / Debian:
 
 ```sh
-sudo apt install build-essential cmake git pkg-config libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils
+sudo apt install build-essential cmake git pkg-config libopencv-dev libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils
 ```
 
 ```sh
@@ -44,8 +44,8 @@ ctest --test-dir build-pdf --output-on-failure
 
 Нужны языки rus и eng; tessdata содержит также pdf.ttf. При необходимости
 задайте TESSDATA_PREFIX равным каталогу tessdata вашей установки.
-CLI — диагностический пример, не готовый модуль OCR Егора. Он использует
-DocumentService для импорта страниц и генерации, затем сохраняет отдельную
+CLI использует тот же OpenCV/OCR-конвейер, что и бот, и вызывает
+DocumentService для импорта страниц и генерации. Затем CLI сохраняет отдельную
 ссылку на результат по указанному пути до очистки временного хранилища.
 
 Нативная Windows-сборка PDF-адаптера пока не настроена: он использует pkg-config
@@ -71,8 +71,8 @@ cmake --build build-bot --target telegram_bot --parallel 2
 и `/generate`: бот должен вернуть PDF с двумя страницами. `/cancel` закрывает
 лекцию и очищает файлы. Если отправка PDF не удалась, повторите `/generate`.
 
-В этой версии OCR работает синхронно: пока формируется PDF, бот ждёт и другие
-обновления не обрабатываются. Предобработка изображений пока не подключена.
+OCR работает синхронно. Пока формируется PDF, обработка новых обновлений ждёт.
+Предобработка и коррекция перспективы запускаются при `/generate`.
 
 ## Автоматическая интеграционная проверка
 
@@ -91,13 +91,15 @@ Linux:
 /usr/bin/python3 tests/pdf_integration.py --binary build-pdf/lecture2pdf_pdf_demo --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 ```
 
-Скрипт создаёт собственные синтетические изображения во временном каталоге,
-проверяет русский и английский текст на нужных страницах, обратный порядок,
-запрет перезаписи результата и очистку при сбое декодирования. Чужие фотографии
-и персональные данные не нужны. Это отдельная проверка, не часть unit-тестов CTest.
+Скрипт создаёт синтетические слайды во временном каталоге. Он проверяет русский
+и английский текст на нужных страницах, исправление перспективы, сохранение
+геометрии без чёткой рамки, обратный порядок страниц, запрет перезаписи
+результата и очистку при сбое декодирования. Скрипт запускается отдельно от CTest.
 
 Для визуальной проверки откройте PDF, найдите слово, выделите и скопируйте текст.
 Автоматическая проверка не гарантирует идеального OCR или выравнивания выделения.
+
+Примеры слайдов и сценарий демонстрации описаны в [документации OCR](egor-ocr.md).
 
 ## CI и фактическая проверка
 

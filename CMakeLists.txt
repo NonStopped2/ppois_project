@@ -22,6 +22,7 @@ if(LECTURE2PDF_WITH_TESSERACT)
     find_package(OpenCV 4 REQUIRED COMPONENTS core imgproc imgcodecs)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(TESSERACT REQUIRED IMPORTED_TARGET tesseract)
+    pkg_check_modules(PANGO REQUIRED IMPORTED_TARGET pangocairo)
     pkg_check_modules(LEPTONICA REQUIRED IMPORTED_TARGET lept)
 
     add_library(lecture2pdf_processing src/processing/ImageProcessor.cpp)
@@ -31,10 +32,11 @@ if(LECTURE2PDF_WITH_TESSERACT)
 
     add_library(lecture2pdf_tesseract
         src/ocr/TesseractOcrEngine.cpp
+        src/pdf/TextPdfBackend.cpp
         src/pdf/TesseractPdfBackend.cpp)
     target_link_libraries(lecture2pdf_tesseract
         PUBLIC lecture2pdf lecture2pdf_processing PkgConfig::TESSERACT
-        PRIVATE opencv_imgproc)
+        PRIVATE opencv_imgproc PkgConfig::PANGO)
     add_executable(lecture2pdf_pdf_demo examples/pdf_demo.cpp)
     target_link_libraries(lecture2pdf_pdf_demo PRIVATE lecture2pdf_tesseract PkgConfig::LEPTONICA)
 endif()

@@ -25,13 +25,13 @@ Studio Build Tools и компонентом Desktop development with C++. В Li
 macOS:
 
 ```sh
-brew install cmake pkg-config opencv tesseract tesseract-lang poppler
+brew install cmake pkg-config opencv tesseract tesseract-lang poppler pango cairo
 ```
 
 Ubuntu / Debian:
 
 ```sh
-sudo apt install build-essential cmake git pkg-config libopencv-dev libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils
+sudo apt install build-essential cmake git pkg-config libopencv-dev libpango1.0-dev fonts-dejavu-core libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils
 ```
 
 ```sh
@@ -40,6 +40,8 @@ cmake -S . -B build-pdf -DLECTURE2PDF_WITH_TESSERACT=ON -DCMAKE_BUILD_TYPE=Debug
 cmake --build build-pdf --parallel 2
 ctest --test-dir build-pdf --output-on-failure
 ./build-pdf/lecture2pdf_pdf_demo lecture.pdf slide1.jpg slide2.jpg
+./build-pdf/lecture2pdf_pdf_demo --text text.pdf slide1.jpg slide2.jpg
+./build-pdf/lecture2pdf_pdf_demo --notes notes.pdf slide1.jpg slide2.jpg
 ```
 
 Для распознавания текста на неоднородном фоне используйте Tesseract 5.
@@ -71,11 +73,14 @@ cmake --build build-bot --target telegram_bot --parallel 2
 
 Перед запуском задайте переменную окружения `TELEGRAM_BOT_TOKEN`, затем выполните
 `./build-bot/telegram_bot`. В личном чате с ботом отправьте `/new`, два фото
-и `/generate`: бот должен вернуть PDF с двумя страницами. `/cancel` закрывает
+и `/generate`. Кнопка «Оригинал» вернёт две страницы с изображениями.
+«Только текст» создаст PDF без фотографий, а «Конспект» сгруппирует текст
+по слайдам. Параметры `--text` и `--notes` в CLI соответствуют этим режимам.
+В Telegram для каждого нового документа создайте лекцию заново. `/cancel` закрывает
 лекцию и очищает файлы. Если отправка PDF не удалась, повторите `/generate`.
 
 OCR работает синхронно. Пока формируется PDF, обработка новых обновлений ждёт.
-Предобработка и коррекция перспективы запускаются при `/generate`.
+Предобработка и коррекция перспективы запускаются по нажатию кнопки режима.
 
 Для локальной проверки обработчиков включите тесты в уже настроенной сборке бота.
 

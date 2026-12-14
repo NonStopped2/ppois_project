@@ -2,6 +2,7 @@
 #include "document/DocumentService.h"
 #include "ocr/TesseractOcrEngine.h"
 #include "pdf/TesseractPdfBackend.h"
+#include "pdf/TextPdfBackend.h"
 #include "storage/FileStorage.h"
 
 #include <allheaders.h>
@@ -20,6 +21,8 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <variant>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -65,7 +68,7 @@ void pollUpdates(TgBot::Bot& bot) {
                 }
                 username = *me->username;
             }
-            updates = bot.getApi().getUpdates(offset, 100, 10, {"message"});
+            updates = bot.getApi().getUpdates(offset, 100, 10, {"message", "callback_query"});
             backoff = 1;
         } catch (const TgBot::TgException& error) {
             const auto code = static_cast<int>(error.errorCode);
@@ -96,7 +99,7 @@ void pollUpdates(TgBot::Bot& bot) {
             if (!update || update->updateId < offset) {
                 continue;
             }
-            if (update->message && addressedToBot(*update->message, username)) {
+            if (update->callbackQuery || (update->message && addressedToBot(*update->message, username))) {
                 bot.getEventHandler().handleUpdate(update);
             }
             offset = update->updateId + 1;
@@ -109,12 +112,15 @@ struct LectureSession {
 
     lecture2pdf::DocumentService document;
     std::filesystem::path pendingPdf;
+    std::string filename;
+    std::int32_t menuId = 0;
 
     std::string status() const {
         return "Страниц: " + std::to_string(document.pageCount());
     }
 
     void invalidatePdf() {
+        menuId = 0;
         if (!pendingPdf.empty()) {
             std::error_code ignored;
             std::filesystem::remove(pendingPdf, ignored);
@@ -124,6 +130,72 @@ struct LectureSession {
 };
 
 using SessionKey = std::pair<std::int64_t, std::int64_t>;
+using Sessions = std::map<SessionKey, LectureSession>;
+
+struct PdfOption {
+    const char* data;
+    const char* title;
+    const char* filename;
+    lecture2pdf::IPdfBackend* backend;
+};
+
+void deliver(const TgBot::Api& api, Sessions& sessions, Sessions::iterator session) {
+    auto& lecture = session->second;
+    const auto chat = session->first.first;
+    try {
+        auto file = TgBot::InputFile::fromFile(lecture.pendingPdf.string(), "application/pdf");
+        file->fileName = lecture.filename;
+        api.sendDocument(chat, file);
+    } catch (const std::exception&) {
+        api.sendMessage(chat, "Не удалось отправить PDF. Лекция сохранена. Повторите /generate.");
+        return;
+    }
+    sessions.erase(session);
+}
+
+void chooseMode(const TgBot::Api& api, Sessions& sessions, const std::vector<PdfOption>& modes,
+                const TgBot::CallbackQuery& query) {
+    const auto* message = query.message
+        ? std::get_if<TgBot::Message::Ptr>(&query.message->value) : nullptr;
+    if (!message || !*message || !(*message)->chat || !query.from || !query.data) {
+        api.answerCallbackQuery(query.id, "Меню недоступно. Повторите /generate.");
+        return;
+    }
+    const auto chat = (*message)->chat->id;
+    const auto session = sessions.find({chat, query.from->id});
+    const auto option = std::find_if(modes.begin(), modes.end(), [&](const PdfOption& item) {
+        return *query.data == item.data;
+    });
+    if (session == sessions.end() || !session->second.menuId ||
+        session->second.menuId != (*message)->messageId || option == modes.end()) {
+        api.answerCallbackQuery(query.id, "Это чужое или устаревшее меню. Используйте /generate.");
+        return;
+    }
+
+    auto& lecture = session->second;
+    lecture.menuId = 0;
+    try {
+        api.answerCallbackQuery(query.id, "Собираю PDF…");
+        api.editMessageText(std::string("Выбран режим «") + option->title + "».", chat,
+                            (*message)->messageId);
+    } catch (const std::exception&) {
+        // A delayed callback can expire while another lecture is being rendered.
+        std::cerr << "Не удалось обновить меню Telegram.\n";
+    }
+
+    try {
+        lecture.filename = option->filename;
+        lecture.pendingPdf = lecture.document.generatePdf(*option->backend);
+    } catch (const lecture2pdf::NoRecognizedText&) {
+        api.sendMessage(chat, "Текст не распознан. Повторите /generate и выберите «Оригинал» "
+                              "или пришлите более чёткий снимок.");
+        return;
+    } catch (const std::exception&) {
+        api.sendMessage(chat, "Не удалось создать PDF. Повторите /generate или начните заново через /cancel.");
+        return;
+    }
+    deliver(api, sessions, session);
+}
 
 SessionKey sessionKey(const TgBot::Message& message) {
     return {message.chat->id, message.from->id};
@@ -232,7 +304,15 @@ void TelegramBot::start() {
 void TelegramBot::start(const TgBot::HttpClient& client) {
     lecture2pdf::TesseractOcrEngine engine;
     lecture2pdf::TesseractPdfBackend backend(engine);
-    std::map<SessionKey, LectureSession> sessions;
+    using TextPdf = lecture2pdf::TextPdfBackend;
+    TextPdf plain(engine, TextPdf::Layout::Plain);
+    TextPdf notes(engine, TextPdf::Layout::Notes);
+    const std::vector<PdfOption> modes{
+        {"pdf:original", "Оригинал", "Lecture.pdf", &backend},
+        {"pdf:text", "Только текст", "Lecture-text.pdf", &plain},
+        {"pdf:notes", "Конспект", "Lecture-notes.pdf", &notes}
+    };
+    Sessions sessions;
     TgBot::Bot bot(token_, client);
     const auto& api = bot.getApi();
     auto& events = bot.getEvents();
@@ -243,7 +323,7 @@ void TelegramBot::start(const TgBot::HttpClient& client) {
             "/status — количество страниц\n"
             "/remove 2 — удалить вторую страницу\n"
             "/move 3 1 — поставить третью страницу первой\n"
-            "/generate — получить PDF с поиском по тексту\n"
+            "/generate — выбрать формат PDF и получить файл\n"
             "/cancel — отменить лекцию");
     });
     events.onCommand("start", help);
@@ -357,26 +437,40 @@ void TelegramBot::start(const TgBot::HttpClient& client) {
             api.sendMessage(message.chat->id, "В лекции пока нет страниц. Пришлите слайд.");
             return;
         }
-        if (lecture.pendingPdf.empty()) {
-            try {
-                lecture.pendingPdf = lecture.document.generatePdf();
-            } catch (const std::exception&) {
-                api.sendMessage(message.chat->id,
-                    "Не удалось создать PDF. Повторите /generate или начните заново через /cancel.");
-                return;
-            }
-        }
-        try {
-            auto file = TgBot::InputFile::fromFile(lecture.pendingPdf.string(), "application/pdf");
-            file->fileName = "Lecture.pdf";
-            api.sendDocument(message.chat->id, file);
-        } catch (const std::exception&) {
-            api.sendMessage(message.chat->id,
-                "Не удалось отправить PDF. Лекция сохранена. Повторите /generate.");
+        if (!lecture.pendingPdf.empty()) {
+            deliver(api, sessions, session);
             return;
         }
-        sessions.erase(session);
+
+        auto keyboard = std::make_shared<TgBot::InlineKeyboardMarkup>();
+        for (const auto& mode : modes) {
+            auto button = std::make_shared<TgBot::InlineKeyboardButton>();
+            button->text = mode.title;
+            button->callbackData = mode.data;
+            keyboard->inlineKeyboard.push_back({button});
+        }
+        const auto menu = api.sendMessage(message.chat->id,
+            "Как оформить PDF?\n\n"
+            "Оригинал — фотографии с поиском по тексту.\n"
+            "Только текст — распознанный текст на белых страницах.\n"
+            "Конспект — текст с заголовками, абзацами и списками.",
+            nullptr, nullptr, keyboard);
+        if (!menu || !menu->messageId) {
+            throw std::runtime_error("Telegram did not return the menu message");
+        }
+        lecture.menuId = menu->messageId;
     }));
+
+    events.onCallbackQuery([&](const TgBot::CallbackQuery::Ptr& query) {
+        if (!query) {
+            return;
+        }
+        try {
+            chooseMode(api, sessions, modes, *query);
+        } catch (const std::exception&) {
+            std::cerr << "Не удалось отправить ответ на выбор режима PDF.\n";
+        }
+    });
 
     events.onCommand("cancel", forSender(api, [&](const TgBot::Message& message) {
         const auto session = sessions.find(sessionKey(message));

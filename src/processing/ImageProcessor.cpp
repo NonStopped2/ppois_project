@@ -87,7 +87,7 @@ std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
 
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(edges, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
-    std::optional<Corners> best;
+    std::vector<cv::Point> best;
     const double imageArea = static_cast<double>(size.area());
     double bestArea = 0.40 * imageArea;
     for (const auto& contour : contours) {
@@ -108,23 +108,36 @@ std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
             continue;
         }
 
-        if (signedArea < 0) {
-            std::reverse(polygon.begin(), polygon.end());
-        }
-        const auto topLeft = std::min_element(polygon.begin(), polygon.end(),
-            [](const cv::Point& left, const cv::Point& right) {
-                return left.x + left.y < right.x + right.y;
-            });
-        std::rotate(polygon.begin(), topLeft, polygon.end());
-        Corners fullSize;
-        for (std::size_t index = 0; index < fullSize.size(); ++index) {
-            fullSize[index] = {static_cast<float>(polygon[index].x) * pixels.cols / size.width,
-                               static_cast<float>(polygon[index].y) * pixels.rows / size.height};
-        }
-        best = fullSize;
+        best = polygon;
         bestArea = area;
     }
-    return best;
+    if (best.empty()) {
+        return std::nullopt;
+    }
+
+    // A filled panel can look like a slide. Ignore its border and a few stray
+    // edges, but keep the full frame if cropping could discard a title or footer.
+    cv::fillConvexPoly(edges, best, cv::Scalar(0));
+    cv::polylines(edges, best, true, cv::Scalar(0), borderMargin(size));
+    const int edgeBudget = std::max(size.width, size.height) / 5;
+    if (cv::countNonZero(edges) > edgeBudget) {
+        return std::nullopt;
+    }
+
+    if (cv::contourArea(best, true) < 0) {
+        std::reverse(best.begin(), best.end());
+    }
+    const auto topLeft = std::min_element(best.begin(), best.end(),
+        [](const cv::Point& left, const cv::Point& right) {
+            return left.x + left.y < right.x + right.y;
+        });
+    std::rotate(best.begin(), topLeft, best.end());
+    Corners fullSize;
+    for (std::size_t index = 0; index < fullSize.size(); ++index) {
+        fullSize[index] = {static_cast<float>(best[index].x) * pixels.cols / size.width,
+                           static_cast<float>(best[index].y) * pixels.rows / size.height};
+    }
+    return fullSize;
 }
 
 cv::Mat rectify(const cv::Mat& pixels, const Corners& source) {

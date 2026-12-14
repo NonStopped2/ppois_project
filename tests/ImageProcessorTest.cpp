@@ -91,3 +91,19 @@ TEST(ImageProcessor, DoesNotCropALargeDrawingOnTheSlide) {
     EXPECT_FALSE(image.perspectiveCorrected);
     EXPECT_EQ(image.pixels.size(), page.size());
 }
+
+TEST(ImageProcessor, KeepsTextOutsideFilledPanels) {
+    for (const int shade : {35, 215}) {
+        SCOPED_TRACE(shade);
+        cv::Mat page(1000, 1800, CV_8UC3, cv::Scalar::all(255));
+        cv::rectangle(page, {125, 145}, {1675, 850}, cv::Scalar::all(shade), cv::FILLED);
+        cv::putText(page, "LECTURE TITLE", {130, 95}, cv::FONT_HERSHEY_SIMPLEX, 1.5, {}, 3);
+        cv::putText(page, "Conclusion and references", {120, 945},
+                    cv::FONT_HERSHEY_SIMPLEX, 1.5, {}, 3);
+
+        const auto image = ImageProcessor{}.process(page);
+
+        EXPECT_FALSE(image.perspectiveCorrected);
+        EXPECT_EQ(image.pixels.size(), page.size());
+    }
+}

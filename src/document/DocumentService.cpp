@@ -7,7 +7,7 @@ namespace lecture2pdf {
 
 DocumentService::DocumentService(IPdfBackend& backend, std::string title,
                                  std::filesystem::path storageRoot)
-    : document_(std::move(title)), storage_(std::move(storageRoot)), generator_(backend) {}
+    : document_(std::move(title)), storage_(std::move(storageRoot)), defaultBackend_(backend) {}
 
 DocumentService::State DocumentService::state() const noexcept { return state_; }
 
@@ -70,12 +70,16 @@ void DocumentService::replacePageImage(std::size_t index,
 }
 
 std::filesystem::path DocumentService::generatePdf() {
+    return generatePdf(defaultBackend_);
+}
+
+std::filesystem::path DocumentService::generatePdf(IPdfBackend& backend) {
     requireCollecting();
     auto snapshot = document_;
     const auto output = storage_.newPath(".pdf");
     state_ = State::Generating;
     try {
-        generator_.generate(snapshot, output);
+        PdfGenerator(backend).generate(snapshot, output);
     } catch (...) {
         state_ = State::Collecting;
         throw;

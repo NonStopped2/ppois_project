@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+from PIL import Image
 import re
 import subprocess
 import tempfile
@@ -67,6 +68,25 @@ def main():
         transparent = str(root / "transparent.pdf")
         run(binary, transparent, str(root / "slide-transparent.png"))
         assert_page_text(transparent, 1, "Пример лекции")
+
+        blank = root / "blank.png"
+        Image.new("RGB", (1400, 800), "white").save(blank)
+        for mode in ("text", "notes"):
+            output = root / f"{mode}.pdf"
+            run(binary, f"--{mode}", output, inputs[0], blank, inputs[1])
+            assert not run("pdfimages", "-list", output).splitlines()[2:], "Unexpected image layer"
+            if mode == "text":
+                assert_page_text(output, 1, "Инкапсуляция")
+                assert_page_text(output, 2, "Текст на слайде не распознан")
+                assert_page_text(output, 3, "Composition connects objects")
+                assert "КОНСПЕКТ" not in run("pdftotext", output, "-")
+            else:
+                assert_page_text(output, 1, "КОНСПЕКТ", "СЛАЙД 1", "Инкапсуляция", "СЛАЙД 3",
+                                 "Текст на слайде не распознан", "Composition connects objects")
+            missing = root / f"empty-{mode}.pdf"
+            before = set(root.iterdir())
+            run(binary, f"--{mode}", missing, blank, success=False)
+            assert set(root.iterdir()) == before, "Empty OCR must not publish a file or leak staging"
 
         existing = root / "normal.pdf"
         original = existing.read_bytes()

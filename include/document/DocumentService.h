@@ -29,6 +29,7 @@ public:
     // Synchronous. Each successful call returns a new file, retained until close.
     // Failure restores Collecting so the user may correct input and retry.
     std::filesystem::path generatePdf();
+    std::filesystem::path generatePdf(IPdfBackend& backend);
     // Use for cancellation or after upload completion. Idempotent; disallowed
     // while Generating. Destructor also performs best-effort cleanup via storage.
     void close();
@@ -38,7 +39,7 @@ private:
 
     Document document_;
     FileStorage storage_;
-    PdfGenerator generator_;
+    IPdfBackend& defaultBackend_;
     State state_ = State::Collecting;
 };
 

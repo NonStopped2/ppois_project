@@ -7,7 +7,7 @@ import re
 import subprocess
 import tempfile
 
-from PIL import Image, ImageDraw, ImageFont
+from slide_fixtures import write_slides
 
 
 def run(*args, success=True):
@@ -24,21 +24,10 @@ def main():
     parser.add_argument("--font", required=True)
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
-    font = ImageFont.truetype(args.font, 56)
     with tempfile.TemporaryDirectory(prefix="lecture2pdf-integration-") as folder:
         root = Path(folder)
-        inputs = []
-        for number, lines in enumerate([
-            ["Лекция о программировании", "Инкапсуляция защищает состояние."],
-            ["Object oriented programming", "Composition connects objects."],
-        ], 1):
-            image = Image.new("RGB", (1800, 1000), "white")
-            draw = ImageDraw.Draw(image)
-            for index, line in enumerate(lines):
-                draw.text((100, 200 + 200 * index), line, font=font, fill="black")
-            path = root / f"slide{number}.png"
-            image.save(path, dpi=(150, 150))
-            inputs.append(str(path))
+        write_slides(root, args.font)
+        inputs = [str(root / name) for name in ("slide-ru.png", "slide-en.png")]
         for filename, paths, fragments in [
             ("normal.pdf", inputs, ["Инкапсуляция", "Composition connects objects"]),
             ("reversed.pdf", inputs[::-1], ["Composition connects objects", "Инкапсуляция"]),

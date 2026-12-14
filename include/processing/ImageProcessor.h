@@ -8,6 +8,7 @@ namespace lecture2pdf {
 
 struct ProcessedImage {
     cv::Mat pixels; // 8-bit BGR image in the final page geometry.
+    bool perspectiveCorrected;
 };
 
 class ImageProcessor {

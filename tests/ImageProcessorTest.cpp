@@ -2,7 +2,9 @@
 #include "storage/FileStorage.h"
 
 #include <gtest/gtest.h>
+#include <opencv2/imgproc.hpp>
 
+#include <array>
 #include <fstream>
 #include <stdexcept>
 
@@ -48,4 +50,34 @@ TEST(ImageProcessor, ExpandsLocalLuminanceContrast) {
     const auto light = image.pixels.at<cv::Vec3b>(400, 730)[0];
     const auto dark = image.pixels.at<cv::Vec3b>(400, 700)[0];
     EXPECT_GT(light - dark, 25);
+}
+
+TEST(ImageProcessor, StraightensACompleteSlideAndKeepsItsContent) {
+    cv::Mat photo(900, 1400, CV_8UC3, cv::Scalar::all(40));
+    const std::array<cv::Point, 4> sheet{{{120, 110}, {1260, 200}, {1170, 770}, {245, 795}}};
+    cv::fillConvexPoly(photo, sheet.data(), sheet.size(), cv::Scalar::all(220));
+    cv::line(photo, {370, 391}, {1020, 407}, cv::Scalar(40, 60, 170), 14);
+
+    const auto image = ImageProcessor{}.process(photo);
+
+    ASSERT_TRUE(image.perspectiveCorrected);
+    EXPECT_EQ(image.pixels.cols, 1400);
+    EXPECT_NEAR(image.pixels.rows, 850, 35);
+    EXPECT_GT(image.pixels.at<cv::Vec3b>(30, 30)[0], 150);
+    cv::Mat coloredInk;
+    cv::inRange(image.pixels, cv::Scalar(0, 0, 120), cv::Scalar(115, 120, 255), coloredInk);
+    EXPECT_GT(cv::countNonZero(coloredInk), 1000);
+}
+
+TEST(ImageProcessor, KeepsUncertainAndClippedImagesAtTheirOriginalGeometry) {
+    cv::Mat photo(800, 1400, CV_8UC3, cv::Scalar::all(55));
+    cv::rectangle(photo, {350, 240}, {800, 580}, cv::Scalar::all(235), cv::FILLED);
+    const auto smallRectangle = ImageProcessor{}.process(photo);
+    EXPECT_FALSE(smallRectangle.perspectiveCorrected);
+    EXPECT_EQ(smallRectangle.pixels.size(), photo.size());
+
+    cv::rectangle(photo, {0, 80}, {1270, 710}, cv::Scalar::all(235), cv::FILLED);
+    const auto clippedSlide = ImageProcessor{}.process(photo);
+    EXPECT_FALSE(clippedSlide.perspectiveCorrected);
+    EXPECT_EQ(clippedSlide.pixels.size(), photo.size());
 }

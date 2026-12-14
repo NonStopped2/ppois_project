@@ -4,6 +4,9 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -12,6 +15,99 @@ namespace {
 
 constexpr int preferredLongEdge = 1400;
 constexpr int maximumLongEdge = 2400;
+constexpr int detectionLongEdge = 1000;
+
+using Corners = std::array<cv::Point2f, 4>;
+
+bool isPlausibleSlide(const std::vector<cv::Point>& corners, cv::Size imageSize) {
+    const int shortEdge = std::min(imageSize.width, imageSize.height);
+    const int margin = std::max(2, shortEdge / 100);
+    for (std::size_t index = 0; index < corners.size(); ++index) {
+        const auto corner = corners[index];
+        if (corner.x < margin || corner.y < margin || corner.x >= imageSize.width - margin ||
+            corner.y >= imageSize.height - margin) {
+            return false;
+        }
+        const cv::Point2d previous = corners[(index + 3) % 4] - corner;
+        const cv::Point2d next = corners[(index + 1) % 4] - corner;
+        const double sideLength = cv::norm(next);
+        if (sideLength < shortEdge * 0.25 ||
+            std::abs(previous.dot(next)) > 0.65 * cv::norm(previous) * sideLength) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
+    const double scale = std::min(1.0, static_cast<double>(detectionLongEdge) /
+                                       std::max(pixels.rows, pixels.cols));
+    const cv::Size size(cvRound(pixels.cols * scale), cvRound(pixels.rows * scale));
+    if (std::min(size.width, size.height) < 100) {
+        return std::nullopt;
+    }
+    cv::Mat thumbnail;
+    cv::resize(pixels, thumbnail, size, 0, 0, cv::INTER_AREA);
+    cv::Mat gray;
+    cv::cvtColor(thumbnail, gray, cv::COLOR_BGR2GRAY);
+    cv::GaussianBlur(gray, gray, {5, 5}, 0);
+    cv::Mat edges;
+    cv::Canny(gray, edges, 40, 120);
+    cv::morphologyEx(edges, edges, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_RECT, {5, 5}));
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(edges, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+    std::optional<Corners> best;
+    const double imageArea = static_cast<double>(size.area());
+    double bestArea = 0.40 * imageArea;
+    for (const auto& contour : contours) {
+        const double outlineArea = cv::contourArea(contour);
+        if (outlineArea < bestArea * 0.9) {
+            continue;
+        }
+        std::vector<cv::Point> polygon;
+        cv::approxPolyDP(contour, polygon, 0.02 * cv::arcLength(contour, true), true);
+        if (polygon.size() != 4 || !cv::isContourConvex(polygon)) {
+            continue;
+        }
+        const double signedArea = cv::contourArea(polygon, true);
+        const double area = std::abs(signedArea);
+        if (area <= bestArea || area > 0.94 * imageArea ||
+            std::abs(outlineArea - area) > 0.10 * area || !isPlausibleSlide(polygon, size)) {
+            continue;
+        }
+
+        if (signedArea < 0) {
+            std::reverse(polygon.begin(), polygon.end());
+        }
+        const auto topLeft = std::min_element(polygon.begin(), polygon.end(),
+            [](const cv::Point& left, const cv::Point& right) {
+                return left.x + left.y < right.x + right.y;
+            });
+        std::rotate(polygon.begin(), topLeft, polygon.end());
+        Corners fullSize;
+        for (std::size_t index = 0; index < fullSize.size(); ++index) {
+            fullSize[index] = {static_cast<float>(polygon[index].x) * pixels.cols / size.width,
+                               static_cast<float>(polygon[index].y) * pixels.rows / size.height};
+        }
+        best = fullSize;
+        bestArea = area;
+    }
+    return best;
+}
+
+cv::Mat rectify(const cv::Mat& pixels, const Corners& source) {
+    const int width = cvRound(std::max(cv::norm(source[1] - source[0]), cv::norm(source[2] - source[3])));
+    const int height = cvRound(std::max(cv::norm(source[3] - source[0]), cv::norm(source[2] - source[1])));
+    const auto right = static_cast<float>(width - 1);
+    const auto bottom = static_cast<float>(height - 1);
+    const Corners destination{{{0, 0}, {right, 0}, {right, bottom}, {0, bottom}}};
+    cv::Mat corrected;
+    cv::warpPerspective(pixels, corrected, cv::getPerspectiveTransform(source.data(), destination.data()),
+                        {width, height});
+    return corrected;
+}
 
 cv::Mat resizeForOcr(const cv::Mat& pixels) {
     const int longEdge = std::max(pixels.cols, pixels.rows);
@@ -59,7 +155,9 @@ ProcessedImage ImageProcessor::process(const cv::Mat& pixels) const {
     if (pixels.empty() || pixels.dims != 2 || pixels.type() != CV_8UC3) {
         throw std::invalid_argument("Image processing requires a non-empty 8-bit BGR image");
     }
-    return {improveContrast(resizeForOcr(pixels))};
+    const auto corners = findSlideCorners(pixels);
+    const auto page = corners ? rectify(pixels, *corners) : pixels;
+    return {improveContrast(resizeForOcr(page)), corners.has_value()};
 }
 
 } // namespace lecture2pdf

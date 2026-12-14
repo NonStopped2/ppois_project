@@ -76,7 +76,7 @@ if(BUILD_TESTING)
     if(TARGET lecture2pdf_processing)
         add_executable(lecture2pdf_processing_tests tests/ImageProcessorTest.cpp)
         target_link_libraries(lecture2pdf_processing_tests PRIVATE
-            lecture2pdf_processing lecture2pdf GTest::gtest_main)
+            lecture2pdf_processing lecture2pdf opencv_imgproc GTest::gtest_main)
         gtest_discover_tests(lecture2pdf_processing_tests)
 
         add_executable(lecture2pdf_ocr_tests tests/TesseractOcrEngineTest.cpp)

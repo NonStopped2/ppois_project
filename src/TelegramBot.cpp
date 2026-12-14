@@ -5,6 +5,7 @@
 #include "storage/FileStorage.h"
 
 #include <allheaders.h>
+#include <opencv2/imgcodecs.hpp>
 #include <tgbot/TgException.h>
 #include <tgbot/tgbot.h>
 
@@ -104,27 +105,64 @@ auto forSender(const TgBot::Api& api, Handler handler) {
     };
 }
 
-void importPhoto(const TgBot::Api& api, const TgBot::PhotoSize& photo,
+const TgBot::PhotoSize* largestPhoto(const TgBot::Message& message) {
+    const TgBot::PhotoSize* best = nullptr;
+    std::int64_t largestArea = 0;
+    if (message.photo) {
+        for (const auto& photo : *message.photo) {
+            if (!photo || photo->fileId.empty() || photo->width <= 0 || photo->height <= 0) {
+                continue;
+            }
+            const auto area = static_cast<std::int64_t>(photo->width) * photo->height;
+            if (area > largestArea) {
+                best = photo.get();
+                largestArea = area;
+            }
+        }
+    }
+    return best;
+}
+
+struct ImageError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+constexpr std::int64_t maxImageBytes = 20 * 1024 * 1024;
+constexpr std::int64_t maxPixels = 24'000'000;
+
+void importPhoto(const TgBot::Api& api, const std::string& fileId,
                  lecture2pdf::DocumentService& document) {
-    const auto remote = api.getFile(photo.fileId);
+    const auto remote = api.getFile(fileId);
     if (!remote || !remote->filePath || remote->filePath->empty()) {
         throw std::runtime_error("Telegram did not return a photo path");
+    }
+    if (remote->fileSize.value_or(0) > maxImageBytes) {
+        throw ImageError("Размер файла превышает 20 МБ. Отправьте слайд как фото.");
     }
     const auto bytes = api.downloadFile(*remote->filePath);
     l_int32 format = IFF_UNKNOWN;
     l_int32 width = 0;
     l_int32 height = 0;
-    if (bytes.empty() || pixReadHeaderMem(reinterpret_cast<const l_uint8*>(bytes.data()),
-            bytes.size(), &format, &width, &height, nullptr, nullptr, nullptr) != 0) {
-        throw std::runtime_error("Telegram did not return a readable image");
+    if (bytes.empty() || bytes.size() > maxImageBytes ||
+        pixReadHeaderMem(reinterpret_cast<const l_uint8*>(bytes.data()), bytes.size(),
+                         &format, &width, &height, nullptr, nullptr, nullptr) != 0 ||
+        (format != IFF_JFIF_JPEG && format != IFF_PNG) || width <= 0 || height <= 0) {
+        throw ImageError("Не удалось прочитать изображение. Пришлите JPEG или PNG.");
+    }
+    if (static_cast<std::int64_t>(width) * height > maxPixels) {
+        throw ImageError("Снимок больше 24 Мп. Уменьшите его или отправьте как фото.");
     }
     lecture2pdf::FileStorage download;
-    const auto path = download.newPath(".jpg");
+    const auto path = download.newPath(format == IFF_PNG ? ".png" : ".jpg");
     std::ofstream file;
     file.exceptions(std::ios::failbit | std::ios::badbit);
     file.open(path, std::ios::binary);
     file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     file.close();
+    // A valid header alone does not guarantee that the OCR decoder can read the page.
+    if (cv::imread(path.string(), cv::IMREAD_COLOR).empty()) {
+        throw ImageError("Файл повреждён. Пришлите изображение заново.");
+    }
     document.addPage(path);
 }
 } // namespace
@@ -160,7 +198,7 @@ void TelegramBot::start() {
     }));
 
     events.onAnyMessage(forSender(api, [&](const TgBot::Message& message) {
-        if (!message.photo || message.photo->empty() || !message.photo->back()) {
+        if (!message.photo && !message.document) {
             return;
         }
         const auto session = sessions.find(sessionKey(message));
@@ -168,8 +206,25 @@ void TelegramBot::start() {
             api.sendMessage(message.chat->id, "Сначала создайте лекцию командой /new.");
             return;
         }
+        const auto* photo = largestPhoto(message);
+        if (!photo && (!message.document || message.document->fileId.empty())) {
+            api.sendMessage(message.chat->id, "Пришлите фото или файл JPEG/PNG.");
+            return;
+        }
+        if (!photo && message.document->fileSize.value_or(0) > maxImageBytes) {
+            api.sendMessage(message.chat->id, "Файл больше 20 МБ. Отправьте слайд как фото.");
+            return;
+        }
         auto& lecture = session->second;
-        importPhoto(api, *message.photo->back(), lecture.document);
+        try {
+            importPhoto(api, photo ? photo->fileId : message.document->fileId, lecture.document);
+        } catch (const ImageError& error) {
+            api.sendMessage(message.chat->id, error.what());
+            return;
+        } catch (const std::exception&) {
+            api.sendMessage(message.chat->id, "Фото не добавлено. Попробуйте отправить его ещё раз.");
+            return;
+        }
         lecture.pendingPdf.clear();
         api.sendMessage(message.chat->id, "Фото добавлено. Страниц: " +
             std::to_string(lecture.document.snapshot().pageCount()));

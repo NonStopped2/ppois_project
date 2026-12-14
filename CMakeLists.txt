@@ -47,7 +47,8 @@ if(LECTURE2PDF_WITH_TELEGRAM)
     find_package(TgBot CONFIG REQUIRED)
     add_executable(telegram_bot src/main.cpp src/TelegramBot.cpp)
     target_compile_features(telegram_bot PRIVATE cxx_std_20)
-    target_link_libraries(telegram_bot PRIVATE TgBot::TgBot lecture2pdf_tesseract PkgConfig::LEPTONICA)
+    target_link_libraries(telegram_bot PRIVATE TgBot::TgBot lecture2pdf_tesseract
+        PkgConfig::LEPTONICA opencv_imgcodecs)
 endif()
 
 include(CTest)

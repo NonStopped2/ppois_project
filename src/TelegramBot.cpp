@@ -6,6 +6,7 @@
 
 #include <allheaders.h>
 #include <opencv2/imgcodecs.hpp>
+#include <tgbot/CurlHttpClient.h>
 #include <tgbot/TgException.h>
 #include <tgbot/tgbot.h>
 
@@ -194,10 +195,17 @@ void importPhoto(const TgBot::Api& api, const std::string& fileId,
 TelegramBot::TelegramBot(const std::string& token) : token_(token) {}
 
 void TelegramBot::start() {
+    TgBot::CurlHttpClient client;
+    std::signal(SIGINT, requestStop);
+    std::signal(SIGTERM, requestStop);
+    start(client);
+}
+
+void TelegramBot::start(const TgBot::HttpClient& client) {
     lecture2pdf::TesseractOcrEngine engine;
     lecture2pdf::TesseractPdfBackend backend(engine);
     std::map<SessionKey, LectureSession> sessions;
-    TgBot::Bot bot(token_);
+    TgBot::Bot bot(token_, client);
     const auto& api = bot.getApi();
     auto& events = bot.getEvents();
 
@@ -354,7 +362,5 @@ void TelegramBot::start() {
     }));
 
     std::cout << "Бот запущен.\n";
-    std::signal(SIGINT, requestStop);
-    std::signal(SIGTERM, requestStop);
     pollUpdates(bot);
 }

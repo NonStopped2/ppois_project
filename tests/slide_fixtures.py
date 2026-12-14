@@ -24,6 +24,10 @@ def write_slides(directory, font_path):
     for name, slide in [("ru", russian), ("en", english), ("low-contrast", low_contrast)]:
         slide.save(directory / f"slide-{name}.png", dpi=(150, 150))
 
+    transparent = Image.new("RGBA", (1400, 800), (0, 0, 0, 0))
+    ImageDraw.Draw(transparent).text((100, 200), "Пример лекции", font=font, fill="black")
+    transparent.save(directory / "slide-transparent.png")
+
     for shade, ink in [(215, "black"), (35, "white")]:
         panel = Image.new("RGB", (1800, 1000), "white")
         draw = ImageDraw.Draw(panel)

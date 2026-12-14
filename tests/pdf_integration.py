@@ -64,6 +64,10 @@ def main():
             assert_page_text(panel, page, "Lecture title", "Example slide content",
                              "Conclusion and references")
 
+        transparent = str(root / "transparent.pdf")
+        run(binary, transparent, str(root / "slide-transparent.png"))
+        assert_page_text(transparent, 1, "Пример лекции")
+
         existing = root / "normal.pdf"
         original = existing.read_bytes()
         run(binary, str(existing), *inputs, success=False)

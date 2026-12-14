@@ -33,10 +33,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, Node.js 24
         with:
           persist-credentials: false
-      - name: Install OCR and PDF check dependencies
+      - name: Install OpenCV, OCR and PDF check dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils python3-pil fonts-dejavu-core
+          sudo apt-get install -y pkg-config libopencv-dev libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils python3-pil fonts-dejavu-core
       - name: Configure PDF adapter
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DLECTURE2PDF_WITH_TESSERACT=ON
       - name: Build

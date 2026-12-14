@@ -5,17 +5,73 @@
 #include "storage/FileStorage.h"
 
 #include <allheaders.h>
+#include <tgbot/TgException.h>
 #include <tgbot/tgbot.h>
 
+#include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
+volatile std::sig_atomic_t stopRequested = 0;
+
+void requestStop(int) {
+    stopRequested = 1;
+}
+
+void pollUpdates(TgBot::Bot& bot) {
+    using namespace std::chrono_literals;
+    std::int32_t offset = 0;
+    int backoff = 1;
+    while (!stopRequested) {
+        std::vector<TgBot::Update::Ptr> updates;
+        int retryAfter = 0;
+        try {
+            updates = bot.getApi().getUpdates(offset, 100, 10, {"message"});
+            backoff = 1;
+        } catch (const TgBot::TgException& error) {
+            const auto code = static_cast<int>(error.errorCode);
+            if (code >= 400 && code < 500 && code != 429 && code != 408) {
+                std::cerr << "Telegram отклонил запрос обновлений (" << code << ").\n";
+                throw;
+            }
+            if (error.parameters) {
+                retryAfter = error.parameters->retryAfter.value_or(0);
+            }
+            retryAfter = std::max(retryAfter, backoff);
+        } catch (const std::runtime_error&) {
+            retryAfter = backoff;
+        }
+        if (retryAfter > 0) {
+            std::cerr << "Сбой получения обновлений. Повтор через " << retryAfter << " с.\n";
+            backoff = std::min(backoff * 2, 30);
+            for (int second = 0; second < retryAfter && !stopRequested; ++second) {
+                std::this_thread::sleep_for(1s);
+            }
+            continue;
+        }
+        // A failed poll must never replay the previously dispatched batch.
+        for (const auto& update : updates) {
+            if (stopRequested) {
+                return;
+            }
+            if (update && update->updateId >= offset) {
+                bot.getEventHandler().handleUpdate(update);
+                offset = update->updateId + 1;
+            }
+        }
+    }
+}
+
 struct LectureSession {
     explicit LectureSession(lecture2pdf::IPdfBackend& backend) : document(backend, "Лекция") {}
 
@@ -152,6 +208,7 @@ void TelegramBot::start() {
     }));
 
     std::cout << "Бот запущен.\n";
-    TgBot::TgLongPoll longPoll(bot);
-    longPoll.startLoop();
+    std::signal(SIGINT, requestStop);
+    std::signal(SIGTERM, requestStop);
+    pollUpdates(bot);
 }

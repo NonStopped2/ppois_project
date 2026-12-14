@@ -59,8 +59,10 @@ def main():
         assert second[0] == "2" and second[3:5] == ["1800", "1000"], second
 
         panel = str(root / "panel.pdf")
-        run(binary, panel, str(root / "slide-panel.jpg"))
-        assert_page_text(panel, 1, "Lecture title", "Example slide content", "Conclusion and references")
+        run(binary, panel, str(root / "slide-panel-215.jpg"), str(root / "slide-panel-35.jpg"))
+        for page in (1, 2):
+            assert_page_text(panel, page, "Lecture title", "Example slide content",
+                             "Conclusion and references")
 
         existing = root / "normal.pdf"
         original = existing.read_bytes()

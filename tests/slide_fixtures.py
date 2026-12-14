@@ -24,13 +24,14 @@ def write_slides(directory, font_path):
     for name, slide in [("ru", russian), ("en", english), ("low-contrast", low_contrast)]:
         slide.save(directory / f"slide-{name}.png", dpi=(150, 150))
 
-    panel = Image.new("RGB", (1800, 1000), "white")
-    draw = ImageDraw.Draw(panel)
-    draw.text((130, 36), "Lecture title", font=font, fill="black")
-    draw.rectangle((125, 145, 1675, 850), fill="#d7d7d7")
-    draw.text((330, 370), "Example slide content", font=font, fill="black")
-    draw.text((120, 893), "Conclusion and references", font=font, fill="black")
-    panel.save(directory / "slide-panel.jpg", quality=90, dpi=(150, 150))
+    for shade, ink in [(215, "black"), (35, "white")]:
+        panel = Image.new("RGB", (1800, 1000), "white")
+        draw = ImageDraw.Draw(panel)
+        draw.text((130, 36), "Lecture title", font=font, fill="black")
+        draw.rectangle((125, 145, 1675, 850), fill=(shade,) * 3)
+        draw.text((330, 370), "Example slide content", font=font, fill=ink)
+        draw.text((120, 893), "Conclusion and references", font=font, fill="black")
+        panel.save(directory / f"slide-panel-{shade}.jpg", quality=90, dpi=(150, 150))
 
     slide = make_slide(font, ["Геометрия лекции", "Perspective correction"],
                        background="#ded4bc", foreground="#25190f")

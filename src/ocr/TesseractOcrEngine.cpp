@@ -32,6 +32,9 @@ TesseractOcrEngine::TesseractOcrEngine(const std::string& languages) {
         start = separator + 1;
     }
     engine_.SetPageSegMode(tesseract::PSM_AUTO);
+    // Sauvola adapts to local backgrounds, e.g. black text on a gray panel
+    // surrounded by white margins. The PDF renderer still gets the RGB page.
+    engine_.SetVariable("thresholding_method", "2");
 }
 
 cv::Size TesseractOcrEngine::recognizePage(const std::filesystem::path& path) {

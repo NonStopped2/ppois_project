@@ -18,6 +18,13 @@ def run(*args, success=True):
     return result.stdout
 
 
+def assert_page_text(pdf, page, *fragments):
+    text = run("pdftotext", "-f", str(page), "-l", str(page), "-enc", "UTF-8", pdf, "-")
+    normalized = " ".join(text.casefold().split())
+    for fragment in fragments:
+        assert " ".join(fragment.casefold().split()) in normalized, text
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
@@ -37,9 +44,20 @@ def main():
             info = run("pdfinfo", output)
             assert re.search(r"^Pages:\s+2\s*$", info, re.MULTILINE), info
             for number, fragment in enumerate(fragments, 1):
-                text = run("pdftotext", "-f", str(number), "-l", str(number),
-                           "-enc", "UTF-8", output, "-")
-                assert " ".join(fragment.casefold().split()) in " ".join(text.casefold().split()), text
+                assert_page_text(output, number, fragment)
+
+        photos = str(root / "photos.pdf")
+        run(binary, photos, str(root / "slide-angled.jpg"), str(root / "slide-low-contrast.png"))
+        assert_page_text(photos, 1, "Геометрия лекции", "Perspective correction")
+        assert_page_text(photos, 2, "Чтение при слабом контрасте", "Low contrast slide")
+        image_rows = [line.split() for line in run("pdfimages", "-list", photos).splitlines()[2:]]
+        assert len(image_rows) == 2, image_rows
+        first, second = image_rows
+        width, height = (int(value) for value in first[3:5])
+        assert 1650 <= width <= 1760 and 930 <= height <= 1050, first
+        assert first[0] == "1" and first[5] == "rgb", first
+        assert second[0] == "2" and second[3:5] == ["1800", "1000"], second
+
         existing = root / "normal.pdf"
         original = existing.read_bytes()
         run(binary, str(existing), *inputs, success=False)
@@ -52,7 +70,7 @@ def main():
         assert not failed.exists()
         assert set(root.iterdir()) == before, "Staging directory leaked after failure"
         run(binary, str(root / "empty.pdf"), success=False)
-    print("PASS: real PDF, rus+eng text, reversed order, no overwrite, failure cleanup")
+    print("PASS: real PDF, rus+eng text, perspective and fallback, order, no overwrite, failure cleanup")
 
 
 if __name__ == "__main__":

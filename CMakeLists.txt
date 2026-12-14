@@ -29,8 +29,12 @@ if(LECTURE2PDF_WITH_TESSERACT)
     target_include_directories(lecture2pdf_processing PUBLIC include)
     target_link_libraries(lecture2pdf_processing PUBLIC opencv_core PRIVATE opencv_imgproc opencv_imgcodecs)
 
-    add_library(lecture2pdf_tesseract src/pdf/TesseractPdfBackend.cpp)
-    target_link_libraries(lecture2pdf_tesseract PUBLIC lecture2pdf PkgConfig::TESSERACT)
+    add_library(lecture2pdf_tesseract
+        src/ocr/TesseractOcrEngine.cpp
+        src/pdf/TesseractPdfBackend.cpp)
+    target_link_libraries(lecture2pdf_tesseract
+        PUBLIC lecture2pdf lecture2pdf_processing PkgConfig::TESSERACT
+        PRIVATE opencv_imgproc)
     add_executable(lecture2pdf_pdf_demo examples/pdf_demo.cpp)
     target_link_libraries(lecture2pdf_pdf_demo PRIVATE lecture2pdf_tesseract PkgConfig::LEPTONICA)
 endif()
@@ -74,5 +78,10 @@ if(BUILD_TESTING)
         target_link_libraries(lecture2pdf_processing_tests PRIVATE
             lecture2pdf_processing lecture2pdf GTest::gtest_main)
         gtest_discover_tests(lecture2pdf_processing_tests)
+
+        add_executable(lecture2pdf_ocr_tests tests/TesseractOcrEngineTest.cpp)
+        target_link_libraries(lecture2pdf_ocr_tests PRIVATE
+            lecture2pdf_tesseract opencv_imgproc opencv_imgcodecs GTest::gtest_main)
+        gtest_discover_tests(lecture2pdf_ocr_tests)
     endif()
 endif()

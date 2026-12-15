@@ -50,6 +50,67 @@ class WorkerTests(unittest.TestCase):
         ]:
             self.assertFalse(check(a, b, context), a)
 
+    def test_nested_moduli_and_continuations(self):
+        parse = worker["expression"]
+        self.assertEqual(parse(r"|a+b|\geqslant||a|-|b||"), "|a+b|≥||a|−|b||")
+        self.assertEqual(parse(r"\left|1-\left|\hat{x}\right|\right|"), "|1−|x̂||")
+        self.assertEqual(parse(r"{\frac{|a|}{|b|}}"), "⟦|a|∕|b|⟧")
+        for value in ("|x||", "|(|x)|", "x||y", "|x+|", "a=b+c=", "x+z+"):
+            self.assertFalse(parse(value), value)
+        self.assertEqual(parse(r"=|x+y|\leq", "= x+y < "), "=|x+y|≤")
+        self.assertFalse(parse(r"=|x+y|\leq", "= x+y > "))
+
+    def test_voting_rejects_ties_and_changed_numbers(self):
+        vote = worker["consensus"]
+        self.assertFalse(vote(["x=2", "x=3"] * 2, "x=2"))
+        self.assertFalse(vote(["x=1.20"] * 4, "x=1.02"))
+        self.assertFalse(vote([r"\frac{x+y}{x\cdot y}"] * 5, "x+y x-y"))
+        self.assertFalse(vote(["x=4.0+2.0=6.0"] * 3, "x=4.5+2.0=6.0"))
+        self.assertFalse(vote(["x=4.0+2.0=6.0"] * 3, "x=4.0+2.0=9.9"))
+        self.assertFalse(vote(["x=4.0+2.0=6.0"] * 3, ""))
+        self.assertFalse(vote(["a=1.01+0.01=1.12"] * 3, "a=1.01+0.01=1.12"))
+        self.assertEqual(vote(["a=1.01+0.01=1.02"] * 2, "a=1,01+0,01=1,0 2"),
+                         "a=1,01+0,01=1,02")
+        product = r"a=x_1\cdot x_2=2.25\cdot0.50=1.125"
+        hint = "a= t - 2 = 2,25 - 0,50 = 1.725"
+        self.assertFalse(vote([product] * 2, hint))
+        self.assertEqual(vote([product] * 3, hint), "a=x₁·x₂=2,25·0,50=1,125")
+        pair = r"x=a\pm b,y=c\pm d"
+        self.assertFalse(vote([pair] * 2, "x=a+b,y=c+d"))
+        from PIL import ImageDraw
+        sample = Image.new("L", (120, 45), 255)
+        draw = ImageDraw.Draw(sample)
+        for x in (20, 90):
+            draw.line((x, 5, x, 34), fill=0, width=3)
+            draw.line((x-15, 20, x+15, 20), fill=0, width=3)
+        self.assertFalse(vote([pair] * 3, "x=a+b,y=c+d", sample))
+        for x in (20, 90):
+            draw.line((x-15, 34, x+15, 34), fill=0, width=3)
+        self.assertEqual(vote([pair] * 3, "x=a+b,y=c+d", sample), "x=a±b,y=c±d")
+
+    def test_retry_after_contradictory_predictions(self):
+        reader = worker["Reader"]()
+        reader.math = Mock(side_effect=[("x=3.12", 0), ("x=T", 0), ("", 0),
+                                        ("x=3,12", 0), ("", 0), ("x=3.12", 0)])
+        self.assertEqual(reader.formula(Image.linear_gradient("L").resize((140, 32)),
+                                        "x=3,12", True), "x=3,12")
+        self.assertLessEqual(reader.math.call_count, 6)
+
+    def test_clean_shadow_and_keep_fraction(self):
+        import numpy as np
+        pixels = np.full((96, 500), 212, dtype=np.uint8)
+        pixels[15:30, 210:230] = 45
+        pixels[46:49, 40:460] = 15
+        pixels[61:77, 220:244] = 45
+        pixels[89:] = 150
+        cleaned = np.asarray(worker["clean_crop"](Image.fromarray(pixels)))
+        self.assertLess(len(cleaned), len(pixels))
+        self.assertGreater(len(cleaned), 77)
+        self.assertTrue(np.array_equal(cleaned, pixels[:len(cleaned)]))
+        tilted = Image.fromarray(pixels[:82]).rotate(2, fillcolor=212, expand=True)
+        corrected = np.asarray(worker["deskew"](tilted))
+        self.assertGreater((corrected < 80).sum(axis=1).max(), 340)
+
     def test_unsupported_is_not_executed(self):
         parse = worker["expression"]
         for text in [r"\input{file}", r"\frac{1}{", r"\frac{\sin x}{x}", r"\write18{bad}",

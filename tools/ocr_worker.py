@@ -44,7 +44,7 @@ SUB = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
 SUP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
 
 
-def expression(value):
+def expression(value, context=""):
     """Parse only supported TeX structures. Return safe Unicode or abstain."""
     if not value or len(value) > 1024 or any(c in value for c in "⟦⟧∕"):
         return ""
@@ -60,83 +60,235 @@ def expression(value):
                        lambda m: (m[1] or m[2]).translate(table), value)
     atom = r"[a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹().,|=±×·+−≤≥<>≈≠/]"
     def balanced(part):
-        depth = 0
+        stack = []
+        previous = ""
         for c in part:
-            depth += (c == "(") - (c == ")")
-            if depth < 0:
-                return False
-        return depth == 0 and part.count("|") % 2 == 0 and "||" not in part
+            if c == "(":
+                stack.append(c)
+            elif c == ")":
+                if not stack or stack.pop() != "(":
+                    return False
+            elif c == "|":
+                # After an operator we open a (possibly nested) absolute
+                # value. Adjacent closing bars must each have an opener.
+                if not previous or previous in "(=±×·+−≤≥<>≈≠/∕⟦":
+                    stack.append("|")
+                    previous = "("
+                    continue
+                if not stack or stack.pop() != "|":
+                    return False
+            previous = c
+        return not stack
 
     def fraction(m):
         if not balanced(m[1]) or not balanced(m[2]):
             return "?"
         return "⟦" + m[1] + "∕" + m[2] + "⟧"
     value = re.sub(r"\\(?:d|t)?frac\{(" + atom + r"+)\}\{(" + atom + r"+)\}", fraction, value)
+    value = re.sub(r"\{(⟦[^⟦⟧]+⟧)\}", r"\1", value)
     if not re.fullmatch("(?:" + atom + "|[⟦⟧∕])+", value) or not balanced(value):
         return ""
-    if not re.search(r"[a-zA-Z0-9αβγδΔπθελσ∞]", value) or re.search(r"[=×·±+−<>≥≤≈≠/][.,]?$", value):
+    if not re.search(r"[a-zA-Z0-9αβγδΔπθελσ∞]", value):
         return ""
+    if re.search(r"[=×·±+−<>≥≤≈≠/][.,]?$", value):
+        # A display derivation can wrap at a relation. C++ also checks
+        # that the next line starts with the same relation.
+        relation = {"≤": "<", "≥": ">", "=": "="}.get(value[-1:])
+        if not relation or not context.rstrip().endswith(relation) or len(value) < 5:
+            return ""
     if re.search(r"[a-zA-Z]{4,}", value) or len(value) > 240:
         return ""
     return value
 
 
-def checked_reading(first, second, context):
-    a, b = expression(first), expression(second)
-    if not a or not b or re.search(r"[0-9][a-zA-Z]{2}", a):
-        return ""
-    if a.startswith(("×", "·", "/")) or context.count("=") > a.count("=") or re.search(r"[+×·=]{2}", a):
-        return ""
-    # Do not let two identical model guesses silently replace a clear minus
-    # (especially a short stroke in a fraction denominator) by multiplication.
-    for sign, symbol in [("[-−]", "−"), (r"\+", "+")]:
-        visible = re.findall(r"(?<=[a-zA-Z0-9])\s*" + sign + r"\s*(?=[a-zA-Z0-9])", context)
-        if len(visible) > a.count(symbol):
-            return ""
+def numeric_tail(value):
+    """True/False for an explicit arithmetic equality, None for symbolic math."""
+    from decimal import Decimal, localcontext
+    m = re.search(r"(?:^|=)([0-9.,+−·×]+)=([0-9]+(?:[.,][0-9]+)?)\.?$", value)
+    if not m:
+        return None
+    left, right = (part.replace(",", ".") for part in m.groups())
+    number = r"[0-9]+(?:\.[0-9]+)?"
+    if not re.fullmatch(r"−?" + number + "(?:[+−·×]" + number + ")*", left):
+        return False
+    with localcontext() as ctx:
+        ctx.prec = 512
+        total = Decimal(0)
+        for term in left.replace("−", "+-").split("+"):
+            if not term:  # leading negative
+                continue
+            product = Decimal(1)
+            for factor in re.split("[×·]", term):
+                product *= Decimal(factor)
+            total += product
+        return total == Decimal(right)
 
-    def decimals(v):
-        return re.findall(r"[0-9]+[.,][0-9]+", v)
 
-    # Decimal comma and point are equivalent only if independently confirmed
-    # by the original numeric strings. Do not repair missing zeros.
-    if not decimals(a) and re.search("[0-9]", a):
-        if re.findall("[0-9]+", a) != re.findall("[0-9]+", context):
-            return ""
-    if decimals(a):
-        numbers = decimals(context)
-        normalize = lambda v: re.sub(r"(?<=[0-9])[.](?=[0-9])", ",", v)
-        if [normalize(n) for n in numbers] != [normalize(n) for n in decimals(a)]:
-            return ""
-        if normalize(a).rstrip(".,") != normalize(b).rstrip(".,"):
-            return ""
-        from_original = iter(numbers)
-        a = re.sub(r"[0-9]+[.,][0-9]+", lambda _: next(from_original), a)
-        if a[-1] in ".," and context.strip()[-1:] in (".", ","):
-            a = a[:-1] + context.strip()[-1]
-    elif a != b:
+def normalize(value):
+    return re.sub(r"(?<=[0-9])\.(?=[0-9])", ",", value).rstrip(".,")
+
+
+def count_plus_minus(crop):
+    """Distinguish ± from + using its lower bar before overriding text OCR."""
+    if crop is None:
+        return 0
+    gray = np.asarray(crop.convert("L"))
+    _, mask = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    count = 0
+    for x, y, w, h, _ in cv2.connectedComponentsWithStats(mask)[2][1:]:
+        if h < 12 or not .8 * h < w < 1.4 * h:
+            continue
+        patch = mask[y:y+h, x:x+w]
+        rows = patch.mean(axis=1)
+        cols = patch.mean(axis=0)
+        if (rows[h//3:2*h//3].max() > .65 and rows[4*h//5:].max() > .65
+                and cols[w//3:2*w//3].max() > .70):
+            count += 1
+    return count
+
+
+def validate(value, context, votes, crop):
+    if not value or re.search(r"[0-9][a-zA-Z]{2}", value):
         return ""
-    # When a numeric equality is present, also require exact arithmetic.
-    arithmetic = re.search(r"(?:^|=)([0-9.,+−·×]+)=([0-9]+(?:[.,][0-9]+)?)\.?$", a)
-    if arithmetic:
-        from decimal import Decimal, localcontext
-        with localcontext() as ctx:
-            ctx.prec = 512
-            left, right = (part.replace(",", ".") for part in arithmetic.groups())
-            try:
-                total = sum(product_decimal(term, Decimal)
-                            for term in left.replace("−", "+-").split("+") if term)
-                if total != Decimal(right):
-                    return ""
-            except ArithmeticError:
+    if (value.startswith(("×", "·", "/")) or context.count("=") > value.count("=")
+            or re.search(r"[+×·=]{2}", value)):
+        return ""
+    exact = numeric_tail(value)
+    if exact is False:
+        return ""
+    # A bad OCR result may veto a correct multiplication. Override only
+    # after three votes, exact arithmetic and independent input agreement.
+    decimal = r"[0-9]+[.,][0-9]+"
+    if exact:
+        # Rejoin a split decimal result only if all digits can be verified.
+        context = re.sub(r"(\d+[.,]\d+)\s+(\d+)(?=\.?\s*$)", r"\1\2", context)
+    numbers = re.findall(decimal, context)
+    seen = list(map(normalize, numbers))
+    predicted = list(map(normalize, re.findall(decimal, value)))
+    verified = (votes >= 3 and exact and len(predicted) >= 3 and
+                len(predicted) == len(seen) and
+                seen[:-1] == predicted[:-1] and len(seen[-1]) == len(predicted[-1]) and
+                sum(a != b for a, b in zip(seen[-1], predicted[-1])) <= 1)
+    if predicted:
+        if seen != predicted and not verified:
+            return ""
+        if verified and seen != predicted:
+            numbers[-1] = predicted[-1].replace(",", "," if "," in numbers[0] else ".")
+        originals = iter(numbers)
+        value = re.sub(decimal, lambda _: next(originals), value)
+        if value[-1] in ".," and context.strip()[-1:] in (".", ","):
+            value = value[:-1] + context.strip()[-1]
+    elif numbers:
+        return ""
+    elif re.search("[0-9]", value):
+        digits = re.findall("[0-9]+", value)
+        if digits != re.findall("[0-9]+", context):
+            # In noisy absolute values OCR can turn variables into digits.
+            # Only trust repeated integer terms anchored by the same
+            # following operator. Never drop a conflicting literal.
+            if votes < 3 or "̂" not in value or "|" not in value or numbers:
                 return ""
-    return a
+            terms = r"(?<!\d)(\d+)\s*([+−-])"
+            anchored = re.findall(terms, value)
+            if (len(anchored) < 2 or len(anchored) != len(digits) or
+                    anchored != re.findall(terms, context.replace("-", "−"))):
+                return ""
+    for sign, symbol in [(r"[-−]", "−"), (r"\+", "+")]:
+        visible = re.findall(r"(?<=[a-zA-Z0-9])\s*" + sign + r"\s*(?=[a-zA-Z0-9])", context)
+        count = value.count(symbol)
+        if (symbol == "+" and votes >= 3 and "±" in value
+                and count_plus_minus(crop) == value.count("±")):
+            count += value.count("±")
+        if len(visible) > count and not verified:
+            return ""
+    return value
 
 
-def product_decimal(term, decimal):
-    result = decimal(1)
-    for factor in re.split("[×·]", term):
-        result *= decimal(factor)
-    return result
+def consensus(readings, context, crop=None):
+    groups = {}
+    for raw in readings:
+        value = expression(raw, context)
+        if value:
+            groups.setdefault(normalize(value), []).append(value)
+    if not groups:
+        return ""
+    winner = max(groups.values(), key=len)
+    if len(winner) < 2 or sum(len(g) == len(winner) for g in groups.values()) > 1:
+        return ""
+    return validate(winner[0], context, len(winner), crop)
+
+
+def checked_reading(first, second, context):
+    return consensus([first, second], context)
+
+
+def clean_crop(crop):
+    """Remove a separated edge shadow, never an internal fraction bar."""
+    g = np.asarray(crop.convert("L"))
+    h, w = g.shape
+    if w < 3 * h or h < 24:
+        return Image.fromarray(g)
+    paper = np.median(g)
+    rows = np.median(g, axis=1)
+    dark = rows < paper - 14
+    # Look only at the two margins. Keep the last clear row as padding.
+    def margin(a, mask):
+        stripe = np.flatnonzero(mask[:h // 6])
+        if len(stripe) < 3 or stripe[0] > h // 18:
+            return 0
+        edge = int(stripe[-1]) + 1
+        blank = np.flatnonzero(np.min(a[edge:edge + max(4, h // 14)], axis=1) > paper - 18)
+        return edge + int(blank[0]) if len(blank) else 0
+    top = margin(g, dark)
+    bottom = margin(g[::-1], dark[::-1])
+    return Image.fromarray(g[top:h-bottom])
+
+
+def deskew(crop):
+    """Estimate a small common tilt from the horizontal projection of the ink."""
+    g = np.asarray(crop)
+    h, w = g.shape
+    if w < 4 * h or w < 240 or h < 8:
+        return crop
+    _, ink = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    y, x = np.nonzero(ink)
+    if len(x) < 120:
+        return crop
+    step = max(1, len(x) // 16000)
+    x, y = x[::step] - w / 2, y[::step] + w // 12 + 2
+    def score(angle):
+        profile = np.bincount(np.rint(y - x * np.tan(np.deg2rad(angle))).astype(int)).astype(float)
+        return profile @ profile
+    angles = np.arange(-3, 3.01, .25)
+    angle = max(angles, key=score)
+    if abs(angle) < .5 or score(angle) < score(0) * 1.07:
+        return crop
+    return crop.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True,
+                       fillcolor=int(np.median(g)))
+
+
+def scaled(crop):
+    crop = ImageOps.autocontrast(crop.convert("L"))
+    scale = min(3, 1536 / max(crop.size))
+    return crop.resize(tuple(max(1, round(d * scale)) for d in crop.size), Image.Resampling.LANCZOS)
+
+
+def variants(crop, numeric=False):
+    clean = clean_crop(crop)
+    base = scaled(clean)
+    for t in (145, 165):
+        yield base.point(lambda v: 255 if v > t else 0)
+    # Retry only on disagreement. Estimate the background over a wider
+    # neighbourhood than a glyph stroke, so faint ink survives a gradient.
+    flat = scaled(deskew(clean))
+    gray = np.asarray(flat)
+    bg = cv2.dilate(gray, np.ones((17, 17), np.uint8))
+    norm = cv2.divide(gray, np.maximum(bg, 1), scale=255)
+    _, binary = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    yield Image.fromarray(binary)
+    # Retain unrotated retries: interpolation can erase thin minus signs.
+    for t in ((130, 180, 190) if numeric else (130, 180)):
+        yield base.point(lambda v: 255 if v > t else 0)
 
 
 class Reader:
@@ -156,15 +308,21 @@ class Reader:
             self.math = LaTeXOCR(image_resizer_path=files[0], encoder_path=files[1],
                                   decoder_path=files[2], tokenizer_json=files[3])
             self.math.encoder_decoder.max_seq_len = 160
-        crop = ImageOps.autocontrast(crop.convert("L"))
-        scale = min(3, 1536 / max(crop.size))
-        crop = crop.resize(tuple(max(1, round(d * scale)) for d in crop.size), Image.Resampling.LANCZOS)
-        for threshold in (145, 165):
+        if discover:
+            samples = variants(crop, numeric=len(re.findall(r"\d+[.,]\d+", hint)) >= 3)
+        else:
+            base = scaled(crop)
+            samples = (base.point(lambda v: 255 if v > t else 0) for t in (145, 165))
+        for sample in samples:
             data = io.BytesIO()
-            crop.point(lambda v: 255 if v > threshold else 0).save(data, "PNG")
+            sample.save(data, "PNG")
             pred, _ = self.math(data.getvalue())
             if discover:
                 readings.append(pred)
+                if len(readings) == 2:
+                    accepted = consensus(readings, hint, crop)
+                    if accepted:
+                        return accepted
             else:
                 readings.append(canonical(pred))
         if not discover:
@@ -173,7 +331,7 @@ class Reader:
             if readings[0] and readings[0] == readings[1]:
                 return "conflict"
             return ""
-        return checked_reading(*readings, hint)
+        return consensus(readings, hint, crop)
 
     def line(self, crop, context, heading=False):
         if self.text is None:

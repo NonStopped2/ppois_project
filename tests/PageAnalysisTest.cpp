@@ -1,3 +1,4 @@
+#include "ocr/LocalModels.h"
 #include "ocr/PageAnalysis.h"
 #include "ocr/SlideRegions.h"
 #include "ocr/TesseractOcrEngine.h"
@@ -217,6 +218,34 @@ TEST(PageAnalysis, JoinsTwoOcrRowsAcrossSpacedFractionBar) {
     EXPECT_EQ(w.reason, "fraction review");
     EXPECT_LE(w.bounds.y, 790);
     EXPECT_GE(w.bounds.y+w.bounds.height, 866);
+}
+
+TEST(PageAnalysis, RepeatedIndexRequiresBothGlyphsOnThisPage) {
+    // No worker: simulate a previously confirmed assignment and an abstention.
+    LocalModels models;
+    auto read = [&](bool otherDigit, bool otherBase, bool ambiguous) {
+        cv::Mat gray(400, 900, CV_8U, white);
+        for (int x : {80, 320, 540}) {
+            cv::putText(gray, x == 540 && otherBase ? "y" : "x", {x, 150},
+                        cv::FONT_HERSHEY_SIMPLEX, 1.6, black, 3);
+            cv::putText(gray, x == 540 && otherDigit ? "2" : "1", {x + 33, 158},
+                        cv::FONT_HERSHEY_SIMPLEX, .9, black, 2);
+        }
+        auto assignment = word("x₁=7", 80, 127, 95);
+        assignment.kind = WordKind::Formula;
+        auto second = assignment;
+        second.bounds.x = 320;
+        second.text = "x₂=8";
+        OcrResult out{"", {}, gray.cols, gray.rows, {{{assignment}}, {{word("$1", 540, 127, 52, 50)}}}};
+        if (ambiguous)
+            out.blocks.push_back({{second}});
+        readExpressions(out, gray, &models);
+        return out.blocks.at(1).words.at(0).text;
+    };
+    EXPECT_EQ(read(false, false, false), "x₁");
+    EXPECT_EQ(read(true, false, false), "[?]");
+    EXPECT_EQ(read(false, true, false), "[?]");
+    EXPECT_EQ(read(false, false, true), "[?]");
 }
 
 TEST(PageAnalysis, EngineReuseAfterInvalidImage) {

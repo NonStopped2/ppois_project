@@ -153,6 +153,77 @@ bool mathematical(const std::vector<OcrWord>& words, size_t i, size_t end) {
            (end - i >= 3 && number && words[i + 1].text == "—" && words[i].text.size() <= 3);
 }
 
+// Use a confirmed same-page assignment as a visual reference. The base
+// and the subscript must match separately, including the vertical offset.
+struct IndexSample {
+    std::string name;
+    cv::Mat base, digit;
+};
+
+IndexSample indexSample(const cv::Mat& gray, const cv::Rect& area, std::string name = {}) {
+    cv::Mat ink, labels, stats, centers;
+    cv::threshold(gray(area), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+    int n = cv::connectedComponentsWithStats(ink, labels, stats, centers);
+    std::vector<cv::Rect> parts;
+    for (int i = 1; i < n; ++i)
+        if (stats.at<int>(i, cv::CC_STAT_AREA) >= 5)
+            parts.emplace_back(stats.at<int>(i, 0), stats.at<int>(i, 1),
+                               stats.at<int>(i, 2), stats.at<int>(i, 3));
+    if (parts.size() < 2 || (name.empty() && parts.size() != 2))
+        return {};
+    std::sort(parts.begin(), parts.end(), [](auto a, auto b) { return a.x < b.x; });
+    auto a = parts[0], b = parts[1];
+    if (a.height < 10 || b.height < 8 || b.x < a.br().x || b.x > a.br().x + a.height / 2 ||
+        b.br().y < a.br().y + a.height / 7 || b.y >= a.br().y)
+        return {};
+    return {name, gray(area)(a), gray(area)(b)};
+}
+
+std::string matchIndex(const std::vector<IndexSample>& samples, const cv::Mat& gray, cv::Rect area) {
+    auto token = indexSample(gray, area);
+    if (token.base.empty())
+        return {};
+    auto matches = [](const cv::Mat& ref, const cv::Mat& part) {
+        if (std::abs(ref.cols - part.cols) > ref.cols * .22 ||
+            std::abs(ref.rows - part.rows) > ref.rows * .22)
+            return false;
+        cv::Mat scaled, score;
+        cv::resize(part, scaled, ref.size());
+        cv::matchTemplate(scaled, ref, score, cv::TM_CCOEFF_NORMED);
+        return score.at<float>(0, 0) >= .9f;
+    };
+    std::string result;
+    for (const auto& sample : samples)
+        if (matches(sample.base, token.base) && matches(sample.digit, token.digit)) {
+            if (!result.empty() && result != sample.name)
+                return {};
+            result = sample.name;
+        }
+    return result;
+}
+
+bool continuesBelow(const OcrResult& out, cv::Rect area, const std::string& value) {
+    std::string relation;
+    for (const std::string sign : {"=", "≤", "≥"})
+        if (value.size() >= sign.size() && value.compare(value.size() - sign.size(), sign.size(), sign) == 0)
+            relation = sign;
+    if (relation.empty())
+        return true;
+    for (const auto& line : out.blocks) {
+        if (line.light || line.words.empty())
+            continue;
+        auto& first = line.words.front();
+        auto b = box(first);
+        if (b.y < area.br().y - area.height / 5 || b.y > area.br().y + area.height ||
+            b.x < area.x - area.width / 2 || b.x > area.br().x)
+            continue;
+        if (first.text.rfind(relation, 0) == 0 || (relation == "≤" && first.text == "<") ||
+            (relation == "≥" && first.text == ">"))
+            return true;
+    }
+    return false;
+}
+
 OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::Rect r,
                   const std::string& context, bool fraction) {
     auto rect = expand(r, std::max(4, gray.cols / 160),
@@ -164,7 +235,8 @@ OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::
     }
     auto value = models ? models->read('F', image, context) : std::string();
 
-    bool accepted = !value.empty() && (!fraction || value.find("⟦") != std::string::npos);
+    bool accepted = !value.empty() && (!fraction || value.find("⟦") != std::string::npos) &&
+                    continuesBelow(out, r, value);
     if (accepted && context.find('=') != std::string::npos && value.find('=') == std::string::npos)
         accepted = false;
     out.decisions.push_back(accepted ? "expression: dual model reading" : "expression: original retained");
@@ -259,12 +331,19 @@ void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
     // Recheck small isolated tokens only on pages that have established an
     // indexed variable. A spelling correction must never invent a new index.
     std::vector<std::string> indexed;
+    std::vector<IndexSample> samples;
     for (auto& l : out.blocks)
         for (auto& w : l.words) {
             if (w.kind != WordKind::Formula || w.text.size() < 4 || w.text[0] < 'a' || w.text[0] > 'z')
                 continue;
-            if (w.text.substr(1, 3) >= "₀" && w.text.substr(1, 3) <= "₉")
-                indexed.push_back(w.text.substr(0, 4));
+            if (w.text.substr(1, 3) < "₀" || w.text.substr(1, 3) > "₉")
+                continue;
+            indexed.push_back(w.text.substr(0, 4));
+            if (w.text.size() > 4 && w.text[4] == '=') {
+                auto sample = indexSample(gray, expand(box(w), 5, 6, gray.size()), indexed.back());
+                if (!sample.base.empty())
+                    samples.push_back(sample);
+            }
         }
     if (models && !indexed.empty()) {
         for (auto& l : out.blocks)
@@ -274,10 +353,13 @@ void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
                     continue;
                 auto rect = expand(box(w), 5, 6, gray.size());
                 auto text = models->read('F', gray(rect), w.text);
+                const bool fallback = text.empty() && !samples.empty();
+                if (fallback)
+                    text = matchIndex(samples, gray, rect);
                 if (std::find(indexed.begin(), indexed.end(), text) != indexed.end()) {
                     w.text = text;
                     w.kind = WordKind::Formula;
-                    w.reason = "repeated neural index";
+                    w.reason = fallback ? "same-page index shape" : "repeated neural index";
                 } else if (w.text.front() == '$' || w.text.back() == ':' ||
                            (w.text.size() == 2 && static_cast<unsigned char>(w.text[0]) >= 192)) {
                     w.kind = WordKind::Review;

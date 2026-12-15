@@ -1,12 +1,16 @@
 #include "pdf/TextPdfBackend.h"
 
+#include "ocr/PageAnalysis.h"
+
 #include <cairo-pdf.h>
+#include <cstring>
 #include <pango/pangocairo.h>
 
 #include <algorithm>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 
 namespace lecture2pdf {
 namespace {
@@ -16,6 +20,54 @@ constexpr double width = 595.28;
 constexpr double height = 841.89;
 constexpr double margin = 52;
 constexpr double bottom = height - margin;
+
+// Pango owns the surface for as long as a line (including a layout copy) needs it.
+PangoAttribute* reviewShape(const std::vector<unsigned char>& png, double size) {
+    struct Stream {
+        const unsigned char* bytes;
+        size_t remaining;
+    } stream{png.data(), png.size()};
+    auto read = [](void* data, unsigned char* dest, unsigned length) -> cairo_status_t {
+        auto& src = *static_cast<Stream*>(data);
+        if (length > src.remaining)
+            return CAIRO_STATUS_READ_ERROR;
+        std::memcpy(dest, src.bytes, length);
+        src.bytes += length;
+        src.remaining -= length;
+        return CAIRO_STATUS_SUCCESS;
+    };
+    auto* surface = cairo_image_surface_create_from_png_stream(read, &stream);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        return nullptr;
+    }
+    const double ratio =
+        double(cairo_image_surface_get_width(surface)) / cairo_image_surface_get_height(surface);
+    const double h = std::min(size * 1.65, (width - 2 * margin - 20) / ratio);
+    PangoRectangle shape{0, int(-.78 * h * PANGO_SCALE), int(h * ratio * PANGO_SCALE), int(h * PANGO_SCALE)};
+    return pango_attr_shape_new_with_data(
+        &shape, &shape, surface,
+        [](gconstpointer p) -> gpointer {
+            return cairo_surface_reference(static_cast<cairo_surface_t*>(const_cast<void*>(p)));
+        },
+        [](gpointer p) { cairo_surface_destroy(static_cast<cairo_surface_t*>(p)); });
+}
+
+void paintReview(cairo_t* cr, PangoAttrShape* attr, gboolean path, gpointer) {
+    if (path || !attr->data)
+        return;
+    auto* surface = static_cast<cairo_surface_t*>(attr->data);
+    double x, y;
+    cairo_get_current_point(cr, &x, &y);
+    const auto& rect = attr->logical_rect;
+    cairo_save(cr);
+    cairo_translate(cr, x, y + double(rect.y) / PANGO_SCALE);
+    cairo_scale(cr, double(rect.width) / PANGO_SCALE / cairo_image_surface_get_width(surface),
+                double(rect.height) / PANGO_SCALE / cairo_image_surface_get_height(surface));
+    cairo_set_source_surface(cr, surface, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
 
 class PageWriter {
     std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> surface_;
@@ -35,6 +87,7 @@ class PageWriter {
         pango_font_description_free(font);
         pango_layout_set_width(layout, (width - 2 * margin - indent) * PANGO_SCALE);
         pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_attributes(layout, nullptr);
         pango_layout_set_text(layout, text.c_str(), -1);
     }
 
@@ -61,11 +114,14 @@ class PageWriter {
         }
     }
 
-public:
+  public:
     PageWriter(const std::filesystem::path& path, bool notes)
         : surface_(cairo_pdf_surface_create(path.string().c_str(), width, height), cairo_surface_destroy),
           context_(cairo_create(surface_.get()), cairo_destroy),
-          layout_(pango_cairo_create_layout(context_.get()), g_object_unref), notes_(notes) {}
+          layout_(pango_cairo_create_layout(context_.get()), g_object_unref), notes_(notes) {
+        pango_cairo_context_set_shape_renderer(pango_layout_get_context(layout_.get()), paintReview, nullptr,
+                                               nullptr);
+    }
 
     void startSlide(std::size_t number) {
         if (!notes_ || !page_ || y_ + 110 > bottom) {
@@ -79,13 +135,22 @@ public:
         }
     }
 
-    void paragraph(const std::string& text, bool heading = false, bool bullet = false) {
-        const double size = heading ? 18 : 12.5;
+    void paragraph(const std::string& text, bool heading = false, bool bullet = false,
+                   PangoAttrList* attrs = nullptr, bool display = false) {
+        const double size = heading ? 15 : display ? 17 : 12.5;
         const double indent = bullet ? 18 : 0;
         prepare(text, size, heading, indent);
+        pango_layout_set_attributes(layout_.get(), attrs);
         // Page headers reuse layout_, so keep the wrapped lines alive across page breaks.
-        std::unique_ptr<PangoLayout, decltype(&g_object_unref)> body(
-            pango_layout_copy(layout_.get()), g_object_unref);
+        std::unique_ptr<PangoLayout, decltype(&g_object_unref)> body(pango_layout_copy(layout_.get()),
+                                                                     g_object_unref);
+        if (heading) {
+            int h = 0;
+            pango_layout_get_size(body.get(), nullptr, &h);
+            const double required = double(h) / PANGO_SCALE + 4 * pango_layout_get_line_count(body.get()) + 34;
+            if (y_ + required > bottom && y_ > 96)
+                newPage();
+        }
         bool first = true;
         for (auto* it = pango_layout_get_lines_readonly(body.get()); it; it = it->next) {
             auto* line = static_cast<PangoLayoutLine*>(it->data);
@@ -101,11 +166,54 @@ public:
             first = false;
             auto* cr = context_.get();
             cairo_set_source_rgb(cr, 0.09, 0.13, 0.19);
-            cairo_move_to(cr, margin + indent, y_ - bounds.y / double(PANGO_SCALE));
+            cairo_move_to(cr, display ? (width - bounds.width / double(PANGO_SCALE)) / 2 : margin + indent,
+                          y_ - bounds.y / double(PANGO_SCALE));
             pango_cairo_show_layout_line(cr, line);
             y_ += advance;
         }
         y_ += heading ? 9 : 5;
+    }
+
+    void block(const OcrBlock& b, size_t slide) {
+        std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attrs(pango_attr_list_new(),
+                                                                               pango_attr_list_unref);
+        const bool heading = notes_ && b.kind == BlockKind::Heading;
+        const bool display = notes_ && b.kind == BlockKind::DisplayMath;
+        const bool bullet = notes_ && b.kind == BlockKind::Item && b.words.front().text == "•";
+        const double size = heading ? 15 : display ? 17 : 12.5;
+        std::string text;
+        auto style = [&](PangoAttribute* a, guint start) {
+            a->start_index = start;
+            a->end_index = text.size();
+            pango_attr_list_insert(attrs.get(), a);
+        };
+        for (size_t i = bullet ? 1 : 0; i < b.words.size(); ++i) {
+            const auto& w = b.words[i];
+            if (!text.empty())
+                text += ' ';
+            if (w.kind == WordKind::Review) {
+                auto* shape = notes_ && !w.crop.empty() ? reviewShape(w.crop, size) : nullptr;
+                if (shape) {
+                    const auto start = text.size();
+                    text += "\uFFFC";
+                    style(shape, start);
+                } else
+                    text += "[Формула на слайде " + std::to_string(slide) + " требует сверки]";
+            } else {
+                text += w.text;
+                if (!w.exponent.empty()) {
+                    if (notes_) {
+                        const auto start = text.size();
+                        text += w.exponent;
+                        style(pango_attr_rise_new(.4 * size * PANGO_SCALE), start);
+                        style(pango_attr_scale_new(.72), start);
+                    } else
+                        text += "^{" + w.exponent + "}";
+                }
+            }
+            text += w.suffix;
+        }
+        paragraph(text, heading, bullet, attrs.get(), display);
     }
 
     void finish() {
@@ -144,11 +252,11 @@ void writeNotes(PageWriter& writer, const std::string& text) {
         }
         const auto marker = line.find(' ');
         const auto prefix = line.substr(0, marker);
-        const bool bullet = marker != std::string::npos &&
-            (prefix == "-" || prefix == "–" || prefix == "•" || prefix == "*" || prefix == "▪");
+        const bool bullet = marker != std::string::npos && (prefix == "-" || prefix == "–" || prefix == "•" ||
+                                                            prefix == "*" || prefix == "▪");
         const auto digitEnd = line.find_first_not_of("0123456789");
         const bool numbered = digitEnd > 0 && digitEnd < 5 &&
-            (line[digitEnd] == '.' || line[digitEnd] == ')') && marker == digitEnd + 1;
+                              (line[digitEnd] == '.' || line[digitEnd] == ')') && marker == digitEnd + 1;
         if (bullet || numbered) {
             flush();
             writer.paragraph(bullet ? trim(line.substr(marker + 1)) : line, false, bullet);
@@ -172,7 +280,9 @@ void TextPdfBackend::write(const Document& document, const std::filesystem::path
     PageWriter writer(outputPdf, notes);
     bool hasText = false;
     std::size_t number = 0;
+    std::string previousTitle;
     for (const auto& slide : document.slides()) {
+        auto lastTitle = std::exchange(previousTitle, {});
         auto result = ocr_.recognize(slide.imagePath());
         writer.startSlide(++number);
         if (result.text.find_first_not_of(" \t\r\n\f") == std::string::npos) {
@@ -180,7 +290,27 @@ void TextPdfBackend::write(const Document& document, const std::filesystem::path
             continue;
         }
         hasText = true;
-        if (notes) {
+        if (!result.blocks.empty()) {
+            auto& blocks = result.blocks;
+            if (notes && blocks.front().kind == BlockKind::Heading)
+                previousTitle = blockText(blocks.front());
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                auto& b = blocks[i];
+                if (b.words.empty() ||
+                    (i == 0 && blocks.size() > 1 && !lastTitle.empty() && previousTitle == lastTitle))
+                    continue;
+                while (notes && (b.kind == BlockKind::Body || b.kind == BlockKind::Item) &&
+                       i + 1 < blocks.size() && blocks[i + 1].kind == BlockKind::Body &&
+                       blocks[i + 1].column == b.column) {
+                    const auto line = blockText(b);
+                    if (line.empty() || line.find_last_of(".:!?;") == line.size() - 1)
+                        break;
+                    auto& more = blocks[++i].words;
+                    b.words.insert(b.words.end(), more.begin(), more.end());
+                }
+                writer.block(b, number);
+            }
+        } else if (notes) {
             writeNotes(writer, result.text);
         } else {
             std::istringstream input(result.text);

@@ -1,0 +1,235 @@
+#include "ocr/PageAnalysis.h"
+#include "ocr/TesseractOcrEngine.h"
+#include "pdf/TextPdfBackend.h"
+#include "storage/FileStorage.h"
+
+#include <gtest/gtest.h>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include <fstream>
+#include <iterator>
+
+using namespace lecture2pdf;
+
+namespace {
+OcrWord word(std::string text, int x, int y, int width = 60, float confidence = 97) {
+    return {std::move(text), {x, y, width, 32}, confidence};
+}
+OcrResult analyze(std::vector<OcrBlock> blocks,
+                  cv::Mat im = cv::Mat(700, 1400, CV_8UC3, cv::Scalar::all(255))) {
+    OcrResult out{"", {}, im.cols, im.rows, std::move(blocks)};
+    tesseract::TessBaseAPI api;
+    if (api.Init(nullptr, "eng") != 0)
+        throw std::runtime_error("Missing English OCR");
+    analyzePage(out, {im, false, im}, api);
+    return out;
+}
+
+void checkSlide(cv::Scalar background, cv::Scalar ink, bool gradient = false, bool italic = false,
+                double angle = 0) {
+    cv::Mat im(800, 1400, CV_8UC3, cv::Scalar::all(255));
+    im.rowRange(0, 225).setTo(background);
+    if (gradient)
+        for (int x = 0; x < im.cols; x++)
+            im(cv::Rect(x, 0, 1, 225)).setTo(cv::Scalar(140, 20 + x / 18, 30));
+    cv::putText(im, "Network Systems", {130, 140}, cv::FONT_HERSHEY_DUPLEX | (italic ? cv::FONT_ITALIC : 0),
+                2.6, ink, 4, cv::LINE_AA);
+    cv::putText(im, "Data Storage", {210, 520}, cv::FONT_HERSHEY_SIMPLEX, 2.4, cv::Scalar::all(10), 4,
+                cv::LINE_AA);
+    if (angle)
+        cv::warpAffine(im, im, cv::getRotationMatrix2D({700, 400}, angle, 1), im.size(), cv::INTER_LINEAR,
+                       cv::BORDER_REPLICATE);
+    FileStorage store;
+    auto path = store.newPath(".png");
+    ASSERT_TRUE(cv::imwrite(path.string(), im));
+    TesseractOcrEngine api("eng");
+    auto result = api.recognize(path);
+    EXPECT_EQ(result.imageWidth, 1400);
+    EXPECT_EQ(result.imageHeight, 800);
+    EXPECT_LE(result.retries, 12);
+    for (auto term : {"Network", "Systems", "Data", "Storage"}) {
+        auto pos = result.text.find(term);
+        EXPECT_NE(pos, std::string::npos) << result.text;
+        if (pos != std::string::npos)
+            EXPECT_EQ(result.text.find(term, pos + 1), std::string::npos) << result.text;
+    }
+    for (auto& w : result.words) {
+        EXPECT_GE(w.bounds.x, 0);
+        EXPECT_GE(w.bounds.y, 0);
+        EXPECT_LE(w.bounds.x + w.bounds.width, im.cols);
+        EXPECT_LE(w.bounds.y + w.bounds.height, im.rows);
+        if (w.text == "Systems")
+            EXPECT_LT(w.bounds.y, 180);
+        if (w.text == "Storage")
+            EXPECT_GT(w.bounds.y, 360);
+    }
+}
+const auto white = cv::Scalar::all(255), black = cv::Scalar::all(0);
+TEST(SlideLayout, BlueBand) {
+    checkSlide({170, 60, 10}, white);
+}
+TEST(SlideLayout, BlackBand) {
+    checkSlide(black, white);
+}
+TEST(SlideLayout, Gradient) {
+    checkSlide(black, white, true);
+}
+TEST(SlideLayout, WhitePaper) {
+    checkSlide(white, black);
+}
+TEST(SlideLayout, Italic) {
+    checkSlide(black, white, false, true);
+}
+TEST(SlideLayout, SeparateBlocks) {
+    checkSlide({80, 45, 80}, white);
+}
+TEST(SlideLayout, Tilt) {
+    checkSlide(black, white, false, false, 2);
+}
+TEST(SlideLayout, LowContrast) {
+    checkSlide(cv::Scalar::all(165), cv::Scalar::all(100));
+}
+
+TEST(PageAnalysis, KeepsRepeatedWordsInColumnOrder) {
+    auto r = analyze({{{word("one", 60, 170)}},
+                      {{word("right", 850, 190)}},
+                      {{word("one", 60, 260)}},
+                      {{word("last", 850, 252)}}});
+    EXPECT_EQ(r.text, "one\none\nright\nlast\n");
+    EXPECT_EQ(r.blocks.back().column, 2);
+}
+TEST(PageAnalysis, KeepsCopyrightAndShortTokensButRemovesRule) {
+    auto r = analyze({{{word("©", 10, 90), word("@", 140, 90), word("C++", 260, 90), word("O(n)", 360, 90),
+                        word("a", 470, 90), word("n", 565, 90), word("10", 680, 90), word("“42”", 810, 90)}},
+                      {{word("____", 55, 135, 800, 12)}}});
+    EXPECT_EQ(r.text, "© @ C++ O(n) a n 10 “42”\n");
+}
+TEST(PageAnalysis, RejectsOnlyConfirmedFrameNoise) {
+    auto r = analyze({{{word("x", 100, 5, 21, 5)}}, {{word("bad", 0, 654, 1390, 11)}}});
+    EXPECT_EQ(r.text, "x\n");
+}
+TEST(PageAnalysis, ChecksUnverifiedComparisonsRegardlessOfConfidence) {
+    auto r = analyze({{{word("2", 12, 120), word("<", 82, 120), word("|b|", 155, 120), word("<", 225, 120),
+                        word("15", 305, 120), word("and", 390, 120), word("7", 470, 120), word("≥", 550, 120),
+                        word("b", 650, 120), word(">", 720, 120), word("0", 830, 120)}}});
+    EXPECT_EQ(r.text, "[?] and [?]\n");
+    ASSERT_EQ(r.words.size(), 3u);
+    for (auto i : {0, 2}) {
+        EXPECT_EQ(r.words[i].kind, WordKind::Review);
+        EXPECT_FALSE(cv::imdecode(r.words[i].crop, cv::IMREAD_COLOR).empty());
+    }
+}
+TEST(PageAnalysis, PreservesUnresolvedSymbolsAndSimpleArithmetic) {
+    std::vector<OcrBlock> lines;
+    int y = 50;
+    for (auto token : {"x²", "x₁", "±", "≠", "≥", "≤", "b × 12ⁿ", "√x", "a + b = c"}) {
+        lines.push_back({{word(token, 250, y, 140)}});
+        y += 59;
+    }
+    auto r = analyze(lines);
+    ASSERT_EQ(r.words.size(), lines.size());
+    for (size_t i = 0; i + 1 < lines.size(); ++i)
+        EXPECT_EQ(r.words[i].kind, WordKind::Review);
+    EXPECT_EQ(r.words.back().text, "a + b = c");
+}
+void checkMarkers(bool numbered) {
+    cv::Mat im(700, 1400, CV_8UC3, white);
+    std::vector<OcrBlock> blocks;
+    for (int k = 0; k < 2; k++) {
+        int y = 180 + k * 150;
+        cv::circle(im, {100, y}, 32, black, -1);
+        if (numbered)
+            cv::putText(im, std::to_string(k + 1), {88, y + 14}, cv::FONT_HERSHEY_SIMPLEX, 1.3, white, 3,
+                        cv::LINE_AA);
+        OcrWord mark{"@", {68, y - 32, 64, 64}, 33};
+        blocks.push_back({{mark, word("Item", 175, y - 16)}});
+    }
+    auto r = analyze(blocks, im);
+    ASSERT_EQ(r.blocks.size(), 2u);
+    for (auto& b : r.blocks)
+        EXPECT_EQ(b.kind, BlockKind::Item);
+    if (!numbered)
+        EXPECT_EQ(r.text, "• Item\n• Item\n");
+    else {
+        EXPECT_GE(r.retries, 2);
+        EXPECT_EQ(r.text.find('@'), std::string::npos);
+        for (int k = 0; k < 2; k++) {
+            const auto& text = r.blocks[k].words.front().text;
+            EXPECT_TRUE(text == "•" || text == std::to_string(k + 1) + ".") << text;
+        }
+    }
+}
+TEST(PageAnalysis, Bullets) {
+    checkMarkers(false);
+}
+TEST(PageAnalysis, NumberedCircles) {
+    checkMarkers(true);
+}
+TEST(PageAnalysis, EngineReuseAfterInvalidImage) {
+    FileStorage storage;
+    auto path = storage.newPath(".png");
+    std::ofstream(path) << "broken";
+    TesseractOcrEngine ocr("eng");
+    EXPECT_THROW(ocr.recognize(path), std::runtime_error);
+    cv::Mat im(800, 1400, CV_8UC3, white);
+    ASSERT_TRUE(cv::imwrite(path.string(), im));
+    EXPECT_TRUE(ocr.recognize(path).words.empty());
+    cv::putText(im, "Clean Page", {150, 240}, cv::FONT_HERSHEY_SIMPLEX, 3, black, 4);
+    ASSERT_TRUE(cv::imwrite(path.string(), im));
+    EXPECT_NE(ocr.recognize(path).text.find("Clean Page"), std::string::npos);
+}
+TEST(PageAnalysis, TextOnlyEngineAndInlineReview) {
+    struct Fake final : IOcrEngine {
+        OcrResult recognize(const std::filesystem::path& path) override {
+            if (path == "old")
+                return {"Heading\nPlain < & >\n", {}, 600, 400};
+            OcrWord mark = word("[?]", 140, 100);
+            mark.kind = WordKind::Review;
+            cv::imencode(".png", cv::Mat(40, 70, CV_8UC3, black), mark.crop);
+            OcrWord power = word("12", 65, 100);
+            power.kind = WordKind::Formula;
+            power.exponent = "b";
+            return {"structured", {}, 600, 400, {{{power, mark}}}};
+        }
+    } fake;
+    FileStorage storage;
+    Document d;
+    d.addPage("old");
+    d.addPage("new");
+    for (auto mode : {TextPdfBackend::Layout::Plain, TextPdfBackend::Layout::Notes}) {
+        auto path = storage.newPath(".pdf");
+        TextPdfBackend(fake, mode).write(d, path);
+        std::ifstream in(path, std::ios::binary);
+        std::string pdf{std::istreambuf_iterator<char>(in), {}};
+        EXPECT_EQ(pdf.substr(0, 4), "%PDF");
+        EXPECT_EQ(pdf.find("/Subtype /Image") != std::string::npos, mode == TextPdfBackend::Layout::Notes);
+    }
+}
+
+TEST(PageAnalysis, FindsMathEvenWithNoOcrWordsAndRestoresScale) {
+#ifdef MATH_FIXTURE
+    if (!std::filesystem::file_size(MATH_FIXTURE))
+        GTEST_SKIP() << "No font atlas";
+    const auto full = cv::imread(MATH_FIXTURE);
+    ASSERT_FALSE(full.empty());
+    cv::Mat reduced;
+    cv::resize(full, reduced, {}, .75, .75, cv::INTER_AREA);
+    OcrResult r{"", {}, reduced.cols, reduced.rows};
+    tesseract::TessBaseAPI api;
+    ASSERT_EQ(api.Init(nullptr, "eng"), 0);
+    // Exhaust the retry budget so only connected components can supply words.
+    r.retries = 12;
+    analyzePage(r, {reduced, true, full}, api);
+    EXPECT_EQ(r.retries, 12);
+    EXPECT_EQ(r.text, "3 < b < 28\n3 ≤ b < 28\n3 > b ≥ 28\n3 ≥ b > 28\n");
+    ASSERT_EQ(r.words.size(), 4u);
+    EXPECT_NEAR(r.words[0].bounds.x, 170, 3);
+    EXPECT_NEAR(r.words[3].bounds.y, 392, 3);
+    for (auto& w : r.words)
+        EXPECT_EQ(w.kind, WordKind::Formula);
+#else
+    GTEST_SKIP() << "No font generator";
+#endif
+}
+} // namespace

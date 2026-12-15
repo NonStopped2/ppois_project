@@ -110,9 +110,18 @@ if(BUILD_TESTING)
             lecture2pdf_processing lecture2pdf opencv_imgproc GTest::gtest_main)
         gtest_discover_tests(lecture2pdf_processing_tests)
 
-        add_executable(lecture2pdf_ocr_tests tests/TesseractOcrEngineTest.cpp)
+        add_executable(lecture2pdf_ocr_tests tests/TesseractOcrEngineTest.cpp tests/PageAnalysisTest.cpp)
         target_link_libraries(lecture2pdf_ocr_tests PRIVATE
             lecture2pdf_tesseract opencv_imgproc opencv_imgcodecs GTest::gtest_main)
+        if(Python3_Interpreter_FOUND)
+            set(math_fixture "${CMAKE_CURRENT_BINARY_DIR}/comparisons.png")
+            add_custom_command(OUTPUT "${math_fixture}"
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/math_fixture.py"
+                        "${LECTURE2PDF_FONT_ROOT}" "${samples}" "${math_fixture}"
+                DEPENDS tests/math_fixture.py "${samples}" VERBATIM)
+            target_sources(lecture2pdf_ocr_tests PRIVATE "${math_fixture}")
+            target_compile_definitions(lecture2pdf_ocr_tests PRIVATE MATH_FIXTURE="${math_fixture}")
+        endif()
         gtest_discover_tests(lecture2pdf_ocr_tests)
     endif()
 endif()

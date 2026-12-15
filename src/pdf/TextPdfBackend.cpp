@@ -372,7 +372,7 @@ void TextPdfBackend::write(const Document& document, const std::filesystem::path
                     if (blocks[i + 1].words.empty())
                         break;
                     const auto& next = blocks[i + 1].words.front().bounds;
-                    if (next.y - last.y - last.height > 1.2 * std::max(last.height, next.height))
+                    if (next.y - last.y - last.height > 2 * std::max(last.height, next.height))
                         break;
                     const auto line = blockText(b);
                     if (line.empty() || line.find_last_of(".:!?;") == line.size() - 1)

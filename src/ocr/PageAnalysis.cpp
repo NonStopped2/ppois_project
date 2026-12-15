@@ -343,7 +343,7 @@ void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, bo
                                        const auto r = box(w);
                                        if ((r & b).area() <= .24 * r.area())
                                            return false;
-                                       if (r.br().x >= b.br().x - 3) {
+                                       if (r.br().x > b.br().x + .10 * b.height) {
                                            const auto last = w.text.find_last_not_of(").,;:!?");
                                            if (last != std::string::npos && last + 1 < w.text.size())
                                                replacement.suffix = w.text.substr(last + 1);

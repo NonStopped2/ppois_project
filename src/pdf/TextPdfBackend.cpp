@@ -154,7 +154,7 @@ class PageWriter {
             accent(cr);
             cairo_rectangle(cr, margin, y_ + 1, 3, 11);
             cairo_fill(cr);
-            label("СЛАЙД   " + std::to_string(number), margin + 10, y_);
+            label("СЛАЙД " + std::to_string(number), margin + 10, y_);
             if (number > 1)
                 rule(cr, margin + 86, y_ + 7, width - 2 * margin - 86);
             y_ += 23;

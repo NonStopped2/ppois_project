@@ -231,9 +231,12 @@ std::vector<Formula> parse(const std::vector<Glyph>& glyphs, std::vector<Formula
             if (g.box.height > H && g.box.width < .24 * H) {
                 ++bars;
                 middle += "|";
-            } else if (g.letter() && g.best > .76)
+            } else if (g.letter() && g.best > .76) {
+                // Three thresholds can agree on the wrong variable if two
+                // templates are nearly tied. Require independent confirmation.
+                f.review |= g.best - g.second < .02;
                 middle += g.symbol;
-            else
+            } else
                 break;
             f.box |= g.box;
             ++j;

@@ -764,6 +764,13 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     orderBlocks(out.blocks, out.imageWidth);
     out.text.clear();
     for (auto& l : out.blocks) {
+        if (models && models->enabled() && l.kind == BlockKind::DisplayMath && l.words.size() == 1 &&
+            l.words.front().kind == WordKind::Formula && l.words.front().exponent.empty() &&
+            l.words.front().suffix.empty()) {
+            l.drawing = models->read('R', {}, l.words.front().text);
+            if (!l.drawing.empty())
+                out.decisions.push_back("MathJax paths received");
+        }
         out.text += blockText(l) + "\n";
         out.words.insert(out.words.end(), l.words.begin(), l.words.end());
     }

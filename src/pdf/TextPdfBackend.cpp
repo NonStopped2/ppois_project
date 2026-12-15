@@ -7,6 +7,8 @@
 #include <pango/pangocairo.h>
 
 #include <algorithm>
+#include <cmath>
+#include <locale>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -53,7 +55,8 @@ void rule(cairo_t* cr, double x, double y, double length) {
     cairo_fill(cr);
 }
 
-// Pango owns the surface for as long as a line (including a layout copy) needs it.
+// Pango owns the surface for as long as a line (including a layout copy) needs
+// it.
 PangoAttribute* reviewShape(const std::vector<unsigned char>& png, double size, bool display) {
     struct Stream {
         const unsigned char* bytes;
@@ -99,6 +102,18 @@ void paintReview(cairo_t* cr, PangoAttrShape* attr, gboolean path, gpointer) {
     cairo_set_source_surface(cr, surface, 0, 0);
     cairo_paint(cr);
     cairo_restore(cr);
+}
+
+std::string linearFormula(std::string term) {
+    for (auto& token :
+         std::vector<std::pair<std::string, std::string>>{{"⟦", "("}, {"∕", ")/("}, {"⟧", ")"}}) {
+        size_t pos = 0;
+        while ((pos = term.find(token.first, pos)) != std::string::npos) {
+            term.replace(pos, token.first.size(), token.second);
+            pos += token.second.size();
+        }
+    }
+    return term;
 }
 
 class PageWriter {
@@ -188,7 +203,8 @@ class PageWriter {
         const double indent = bullet ? 18 : 0;
         prepare(text, size, heading || itemTitle, display ? 30 : indent);
         pango_layout_set_attributes(layout_.get(), attrs);
-        // Page headers reuse layout_, so keep the wrapped lines alive across page breaks.
+        // Page headers reuse layout_, so keep the wrapped lines alive across page
+        // breaks.
         std::unique_ptr<PangoLayout, decltype(&g_object_unref)> body(pango_layout_copy(layout_.get()),
                                                                      g_object_unref);
         if (heading || itemTitle || display) {
@@ -230,6 +246,91 @@ class PageWriter {
             y_ += advance;
         }
         y_ += heading || display ? 11 : itemTitle ? 2 : 6;
+    }
+
+    // Rescale only after validating the entire path stream. The recording
+    // surface lets us discard malformed data without touching the actual PDF.
+    bool vectorEquation(const std::string& data, const std::string& value) {
+        if (data.empty() || data.size() > 524288)
+            return false;
+        std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> recording(
+            cairo_recording_surface_create(CAIRO_CONTENT_COLOR_ALPHA, nullptr), cairo_surface_destroy);
+        std::unique_ptr<cairo_t, decltype(&cairo_destroy)> pen(cairo_create(recording.get()), cairo_destroy);
+        cairo_set_source_rgb(pen.get(), .10, .145, .16);
+        std::istringstream commands(data);
+        commands.imbue(std::locale::classic());
+        char op;
+        bool active = false;
+        while (commands >> op) {
+            if (op != 'M' && !active)
+                return false;
+            double v[6];
+            int count = op == 'C' ? 6 : (op == 'L' || op == 'M') ? 2 : 0;
+            for (int i = 0; i < count; ++i)
+                if (!(commands >> v[i]) || !std::isfinite(v[i]) || std::abs(v[i]) > 200000)
+                    return false;
+            switch (op) {
+            case 'M':
+                cairo_move_to(pen.get(), v[0], v[1]);
+                active = true;
+                break;
+            case 'L':
+                cairo_line_to(pen.get(), v[0], v[1]);
+                break;
+            case 'C':
+                cairo_curve_to(pen.get(), v[0], v[1], v[2], v[3], v[4], v[5]);
+                break;
+            case 'Z':
+                cairo_close_path(pen.get());
+                break;
+            case 'F':
+                cairo_fill(pen.get());
+                active = false;
+                break;
+            default:
+                return false;
+            }
+        }
+        if (active || cairo_status(pen.get()) != CAIRO_STATUS_SUCCESS)
+            return false;
+        double x, y, w, h;
+        cairo_recording_surface_ink_extents(recording.get(), &x, &y, &w, &h);
+        if (w <= 0 || h <= 0)
+            return false;
+        const double scale = std::min({.020, (width - 2 * margin - 28) / w, 94. / h});
+        if (scale < .009)
+            return false;
+        const double advance = h * scale + 22;
+        if (y_ + advance > bottom)
+            newPage();
+        auto* cr = context_.get();
+        cairo_save(cr);
+        // Keep a searchable, linear representation beneath the opaque panel.
+        prepare(linearFormula(value), 14, false);
+        pango_layout_set_width(layout_.get(), -1);
+        int tw, th;
+        pango_layout_get_size(layout_.get(), &tw, &th);
+        const double fit = std::min(1., (width - 2 * margin - 28) * PANGO_SCALE / std::max(1, tw));
+        cairo_save(cr);
+        cairo_translate(cr, (width - fit * tw / PANGO_SCALE) / 2,
+                        y_ + (advance - fit * th / PANGO_SCALE) / 2);
+        cairo_scale(cr, fit, fit);
+        cairo_move_to(cr, 0, 0);
+        pango_cairo_show_layout(cr, layout_.get());
+        cairo_restore(cr);
+        cairo_set_source_rgb(cr, .943, .969, .963);
+        cairo_rectangle(cr, margin, y_, width - 2 * margin, advance);
+        cairo_fill(cr);
+        accent(cr);
+        cairo_rectangle(cr, margin, y_, 2.5, advance);
+        cairo_fill(cr);
+        cairo_translate(cr, (width - w * scale) / 2, y_ + 11);
+        cairo_scale(cr, scale, scale);
+        cairo_set_source_surface(cr, recording.get(), -x, -y);
+        cairo_paint(cr);
+        cairo_restore(cr);
+        y_ += advance + 11;
+        return true;
     }
 
     // The worker sends only single-level, validated fractions. Measure the
@@ -318,6 +419,9 @@ class PageWriter {
         const bool heading = notes_ && b.kind == BlockKind::Heading;
         const bool display = notes_ && b.kind == BlockKind::DisplayMath;
         if (display && b.words.size() == 1 && b.words.front().kind == WordKind::Formula &&
+            vectorEquation(b.drawing, b.words.front().text))
+            return;
+        if (display && b.words.size() == 1 && b.words.front().kind == WordKind::Formula &&
             b.words.front().text.find("⟦") != std::string::npos &&
             equation(mathSpacing(b.words.front().text)))
             return;
@@ -347,16 +451,9 @@ class PageWriter {
                 const auto mathStart = text.size();
                 auto term = w.text;
                 if (w.kind == WordKind::Formula) {
-                    for (auto& token : std::vector<std::pair<std::string, std::string>>{
-                             {"⟦", "("}, {"∕", ")/("}, {"⟧", ")"}}) {
-                        size_t pos = 0;
-                        while ((pos = term.find(token.first, pos)) != std::string::npos) {
-                            term.replace(pos, token.first.size(), token.second);
-                            pos += token.second.size();
-                        }
-                    }
+                    term = linearFormula(term);
                 }
-                if (notes_ && w.reason == "RapidLaTeXOCR agreement")
+                if (notes_ && w.reason == "formula OCR agreement")
                     term = mathSpacing(term);
                 text += term;
                 if (notes_ && w.kind == WordKind::Formula) {

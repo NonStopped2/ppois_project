@@ -37,6 +37,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_retries_do_not_starve_later_expressions(self):
         reader = worker["Reader"]()
+        reader.window, reader.extra_limit = 25, 5
         reader.retries.extend([(1, 3), (2, 2)])
         self.assertFalse(reader.retry_available(25))
         self.assertTrue(reader.retry_available(26))
@@ -132,6 +133,25 @@ class WorkerTests(unittest.TestCase):
         reader.math = Mock(side_effect=[("15^{n}", 0), ("15^{m}", 0)])
         self.assertFalse(reader.formula(Image.new("L", (30, 20)), "15^{n}"))
         self.assertEqual(reader.math.call_count, 2)
+
+    def test_second_model_on_disagreement(self):
+        reader = worker["Reader"]()
+        reader.math = Mock(side_effect=[("x=3", 0), ("x=5", 0)])
+        reader.secondary = Mock(return_value="x=3")
+        self.assertEqual(reader.formula(Image.new("L", (120, 35)), "x=3", True), "x=3")
+        reader.secondary.assert_called_once()
+
+    def test_secondary_cannot_override_arithmetic(self):
+        reader = worker["Reader"]()
+        reader.math = Mock(return_value=("?", 0))
+        reader.secondary = Mock(return_value="1+2=5")
+        self.assertFalse(reader.formula(Image.new("L", (120, 35)), "1+2=5", True))
+
+    def test_secondary_failure_preserves_fallback(self):
+        reader = worker["Reader"]()
+        reader.math = Mock(side_effect=[("?", 0), ("?", 0)] + [("x=4", 0)] * 3)
+        reader.secondary = Mock(side_effect=RuntimeError())
+        self.assertEqual(reader.formula(Image.new("L", (120, 35)), "x=4", True), "x=4")
 
     def test_text_safeguards(self):
         propose = worker["propose"]

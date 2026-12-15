@@ -25,6 +25,7 @@ class LocalModels {
     using Clock = std::chrono::steady_clock;
     Clock::time_point deadline_{}, retryAfter_{};
     std::string home_;
+    int seconds_ = 60;
     int channel_ = -1, pid_ = -1, math_ = 0, lines_ = 0;
     bool openWorker();
     void stop();

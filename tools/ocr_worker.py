@@ -1,5 +1,7 @@
 """Private, sequential CPU recognizer. Only length-prefixed local crops cross stdin."""
 import io
+import os
+import subprocess
 import re
 import struct
 import time
@@ -293,17 +295,98 @@ def variants(crop, numeric=False):
         yield base.point(lambda v: 255 if v > t else 0)
 
 
+class PixReader:
+    """Lazy second opinion. Only load the pinned, local, non-KV ONNX pair."""
+    def __init__(self, path):
+        from tokenizers import Tokenizer
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+
+        def session(name):
+            return ort.InferenceSession(str(path / name), opts, providers=["CPUExecutionProvider"])
+
+        self.encoder = session("encoder_model.onnx")
+        self.decoder = session("decoder_model.onnx")
+        self.tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
+
+    def __call__(self, image, deadline):
+        image = image.convert("RGB").resize((384, 384), Image.Resampling.BICUBIC)
+        tensor = np.asarray(image, np.float32).transpose(2, 0, 1) / 127.5 - 1
+        states = self.encoder.run(None, {"pixel_values": tensor[None]})[0]
+        ids = [1]
+        for _ in range(128):
+            if time.monotonic() >= deadline:
+                break
+            logits = self.decoder.run(["logits"], {"input_ids": np.asarray([ids], np.int64),
+                                                    "encoder_hidden_states": states})[0]
+            token = int(logits[0, -1].argmax())
+            if token == 2:
+                return self.tokenizer.decode(ids)
+            ids.append(token)
+        return ""  # Never vote with a truncated prediction.
+
+
+def drawing(value):
+    directory = ROOT.parent / "math"
+    if not (directory / "node").is_file() or len(value) > 240:
+        return ""
+    try:
+        data = subprocess.run([directory / "node", directory / "render.cjs"],
+                              input=value.encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env={}, timeout=3, check=True).stdout
+        return data.decode("ascii") if len(data) <= 524288 else ""
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
 class Reader:
     def __init__(self):
         self.text = self.math = None
         self.retries = deque()
+        self.secondary = None
+        self.window = int(os.environ.get("LECTURE2PDF_OCR_SECONDS", "60"))
+        self.extra_limit = 5 + .5 * (self.window - 25)
 
     def retry_available(self, now):
         # Keep the first two passes available for later expressions on slow
         # CPUs. Charge only extra passes, never reset at a request boundary.
-        while self.retries and self.retries[0][0] <= now - 25:
+        while self.retries and self.retries[0][0] <= now - self.window:
             self.retries.popleft()
-        return sum(cost for _, cost in self.retries) < 5
+        return sum(cost for _, cost in self.retries) < self.extra_limit
+
+    def second_opinion(self, crop, hint, readings):
+        directory = ROOT.parent / "pix"
+        if self.secondary is None and not directory.is_dir():
+            return ""
+        if self.secondary is False:
+            return ""
+        for attempt in range(2):
+            start = time.monotonic()
+            if not self.retry_available(start):
+                break
+            remaining = self.extra_limit - sum(cost for _, cost in self.retries)
+            try:
+                if self.secondary is None:
+                    self.secondary = PixReader(directory)
+                sample = clean_crop(crop)
+                if attempt:
+                    sample = scaled(deskew(sample))
+                    if sample.size == crop.size:
+                        break
+                result = self.secondary(sample, start + min(8, remaining))
+            except Exception:
+                self.secondary = False
+                return ""
+            finally:
+                end = time.monotonic()
+                self.retries.append((end, end - start))
+            if not result:
+                break
+            readings.append(result)
+            accepted = consensus(readings, hint, crop)
+            if accepted:
+                return accepted
+        return ""
 
     def formula(self, crop, hint, discover=False):
         expected = canonical(hint)
@@ -337,7 +420,7 @@ class Reader:
             if discover:
                 readings.append(pred)
                 if len(readings) == 2:
-                    accepted = consensus(readings, hint, crop)
+                    accepted = consensus(readings, hint, crop) or self.second_opinion(crop, hint, readings)
                     if accepted:
                         return accepted
             else:
@@ -403,6 +486,16 @@ def propose(context, result):
     return f"{i} {b}"
 
 
+def recognize(reader, mode, meta, png):
+    with Image.open(io.BytesIO(png)) as image:
+        if image.width * image.height <= 1200000:
+            if mode in (b"M", b"F"):
+                return reader.formula(image, meta.decode("utf-8"), mode == b"F")
+            elif mode in (b"T", b"H"):
+                return reader.line(image, meta.decode("utf-8"), mode == b"H")
+    return ""
+
+
 def main():
     reader = Reader()
     src, dst = sys.stdin.buffer, sys.stdout.buffer
@@ -419,12 +512,10 @@ def main():
         reply = ""
         try:
             meta, png = payload.split(b"\n", 1)
-            with Image.open(io.BytesIO(png)) as image:
-                if image.width * image.height <= 1200000:
-                    if mode in (b"M", b"F"):
-                        reply = reader.formula(image, meta.decode("utf-8"), mode == b"F")
-                    elif mode in (b"T", b"H"):
-                        reply = reader.line(image, meta.decode("utf-8"), mode == b"H")
+            if mode == b"R":
+                reply = drawing(meta.decode("utf-8"))
+            else:
+                reply = recognize(reader, mode, meta, png)
         except Exception:
             # No snippets, filenames or model output in service logs.
             reply = ""

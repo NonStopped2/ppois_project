@@ -35,6 +35,7 @@ struct OcrBlock {
     BlockKind kind = BlockKind::Body;
     int column = 0;
     bool light = false;
+    std::string drawing{}; // Optional vector paths for a confirmed display equation.
 };
 
 struct OcrResult {

@@ -1,6 +1,7 @@
 #include "ocr/LocalModels.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <opencv2/imgcodecs.hpp>
@@ -24,12 +25,19 @@ LocalModels::LocalModels() {
     const char* dir = std::getenv("LECTURE2PDF_OCR_HOME");
     if (dir && *dir == '/')
         home_ = dir;
+    if (const char* setting = std::getenv("LECTURE2PDF_OCR_SECONDS")) {
+        int value = 0;
+        const char* end = setting + std::strlen(setting);
+        auto parsed = std::from_chars(setting, end, value);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && value >= 25 && value <= 120)
+            seconds_ = value;
+    }
 }
 LocalModels::~LocalModels() {
     stop();
 }
 void LocalModels::startPage() {
-    deadline_ = Clock::now() + 25s;
+    deadline_ = Clock::now() + std::chrono::seconds(seconds_);
     math_ = lines_ = 0;
 }
 bool LocalModels::enabled() const {
@@ -45,7 +53,8 @@ bool LocalModels::openWorker() {
          parallel[] = "TOKENIZERS_PARALLELISM=false", utf[] = "LANG=C.UTF-8";
     char* argv[] = {python.data(), flags, script.data(), nullptr};
     // In particular, do not pass the Telegram credentials to the model process.
-    char* env[] = {omp, blas, parallel, utf, nullptr};
+    auto budget = "LECTURE2PDF_OCR_SECONDS=" + std::to_string(seconds_);
+    char* env[] = {omp, blas, parallel, utf, budget.data(), nullptr};
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions) != 0) {
         close(fds[0]);
@@ -111,17 +120,18 @@ bool LocalModels::transfer(void* bytes, size_t left, bool writing) {
     return true;
 }
 std::string LocalModels::read(char mode, const cv::Mat& crop, const std::string& context) {
-    if (!enabled() || crop.empty() || crop.total() > 1200000 || context.size() > 4096 ||
+    const bool render = mode == 'R';
+    if (!enabled() || (!render && crop.empty()) || crop.total() > 1200000 || context.size() > 4096 ||
         context.find_first_of("\r\n") != std::string::npos || ((mode == 'T' || mode == 'H') && ++lines_ > 12))
         return {};
     std::vector<unsigned char> png;
-    if (!cv::imencode(".png", crop, png) || png.size() + context.size() + 1 > 2097152)
+    if ((!render && !cv::imencode(".png", crop, png)) || png.size() + context.size() + 1 > 2097152)
         return {};
     std::string meta = context + "\n";
     uint32_t len = htonl(static_cast<uint32_t>(meta.size() + png.size()));
     if ((channel_ >= 0 || openWorker()) && transfer(&mode, 1, true) && transfer(&len, 4, true) &&
         transfer(meta.data(), meta.size(), true) && transfer(png.data(), png.size(), true) &&
-        transfer(&len, 4, false) && ntohl(len) <= 1024) {
+        transfer(&len, 4, false) && ntohl(len) <= (render ? 524288u : 1024u)) {
         std::string result(ntohl(len), ' ');
         if (transfer(result.data(), result.size(), false)) {
             if (mode == 'M' || mode == 'F')
@@ -130,12 +140,13 @@ std::string LocalModels::read(char mode, const cv::Mat& crop, const std::string&
         }
     }
     stop();
-    retryAfter_ = Clock::now() + 30s;
+    // A page timeout is local to this slide. Only back off on worker failure.
+    if (Clock::now() + 1ms < deadline_)
+        retryAfter_ = Clock::now() + 30s;
     return {};
 }
 #else
-void LocalModels::stop() {
-}
+void LocalModels::stop() {}
 std::string LocalModels::read(char, const cv::Mat&, const std::string&) {
     return {};
 }

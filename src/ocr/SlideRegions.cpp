@@ -241,7 +241,7 @@ OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::
         accepted = false;
     out.decisions.push_back(accepted ? "expression: dual model reading" : "expression: original retained");
     if (accepted)
-        return {value, bounds(r), 95, WordKind::Formula, {}, {}, {}, "RapidLaTeXOCR agreement"};
+        return {value, bounds(r), 95, WordKind::Formula, {}, {}, {}, "formula OCR agreement"};
     OcrWord word{"[?]", bounds(r), 0,  WordKind::Review,
                  {},    {},        {}, fraction ? "fraction review" : "expression review"};
     // Remove projector grey only in the review copy. Preserve the untouched

@@ -203,6 +203,32 @@ TEST(PageAnalysis, FractionWithNoOcrWordsIsPreservedWhole) {
     EXPECT_GE(w.bounds.y + w.bounds.height, 358);
 }
 
+TEST(PageAnalysis, ShortFractionsRequireCentredInkOnBothSides) {
+    auto detect = [](int offset, bool narrow, bool invert) {
+        cv::Mat gray(950, 1500, CV_8UC1, white);
+        cv::line(gray, {712, 454}, {787, 454}, black, 2);
+        for (int x : {714, 741, 769})
+            cv::rectangle(gray, {x, 430, 16, 16}, black, cv::FILLED);
+        if (narrow) {
+            for (int x : {739, 758})
+                cv::rectangle(gray, {x, 461, 3, 26}, black, cv::FILLED);
+            cv::rectangle(gray, {746, 465, 8, 18}, black, cv::FILLED);
+        } else if (offset >= 0) {
+            cv::rectangle(gray, {739 + offset, 463, 23, 16}, black, cv::FILLED);
+        }
+        if (invert)
+            cv::flip(gray, gray, 0);
+        OcrResult result{"", {}, gray.cols, gray.rows};
+        readExpressions(result, gray, nullptr);
+        return result.blocks.size();
+    };
+    EXPECT_EQ(detect(0, false, false), 1u);
+    EXPECT_EQ(detect(0, false, true), 1u);
+    EXPECT_EQ(detect(0, true, false), 1u);
+    EXPECT_EQ(detect(21, false, false), 0u);
+    EXPECT_EQ(detect(-1, false, false), 0u);
+}
+
 TEST(PageAnalysis, JoinsTwoOcrRowsAcrossSpacedFractionBar) {
     cv::Mat gray(1050, 1400, CV_8UC1, white);
     for (int y : {790, 845}) {

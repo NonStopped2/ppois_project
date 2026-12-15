@@ -80,9 +80,20 @@ std::vector<cv::Rect> fractions(const cv::Mat& gray) {
                 ++m;
             }
         }
-        if (n < 2 || m < 2 || std::min(above.width, below.width) < unit || above.br().y < cy - .95 * unit ||
-            below.y > cy + .95 * unit)
+        if (!n || !m || above.br().y < cy - .95 * unit || below.y > cy + .95 * unit)
             continue;
+        // A single letter or a narrow absolute value can be shorter than
+        // one unit. Require a centred pair with a wider opposite term so
+        // dividers, underlines and isolated dashes don't acquire nearby text.
+        if (n < 2 || m < 2 || std::min(above.width, below.width) < unit) {
+            auto centred = [&](cv::Rect term) {
+                return std::abs(term.x + term.width * .5 - bar.x - bar.width * .5) <= .15 * bar.width &&
+                       term.width >= .32 * unit && term.height >= .36 * unit;
+            };
+            if (bar.width > 6 * unit || !centred(above) || !centred(below) ||
+                std::max(n, m) < 2 || std::max(above.width, below.width) < .6 * bar.width)
+                continue;
+        }
         cv::Rect region = bar | above | below;
         auto found = std::find_if(rows.begin(), rows.end(), [&](auto r) {
             return std::abs(r.y + r.height / 2 - cy) < .65 * unit &&

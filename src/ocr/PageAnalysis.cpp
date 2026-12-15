@@ -1,0 +1,428 @@
+#include "ocr/PageAnalysis.h"
+#include "ocr/FormulaRecognizer.h"
+
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+#include <tesseract/baseapi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <numeric>
+
+namespace lecture2pdf {
+namespace {
+constexpr int retryLimit = 12;
+cv::Rect box(const OcrWord& w) {
+    auto b = w.bounds;
+    return {b.x, b.y, b.width, b.height};
+}
+OcrBounds bounds(cv::Rect r) {
+    return {r.x, r.y, r.width, r.height};
+}
+cv::Rect extent(const OcrBlock& l) {
+    cv::Rect r;
+    for (auto& w : l.words)
+        r |= box(w);
+    return r;
+}
+double center(cv::Rect r) {
+    return r.y + .5 * r.height;
+}
+cv::Rect pad(cv::Rect r, int n, cv::Size size) {
+    return cv::Rect(r.x - n, r.y - n, r.width + 2 * n, r.height + 2 * n) & cv::Rect({}, size);
+}
+double confidence(const OcrBlock& l) {
+    double sum = 0;
+    for (auto& w : l.words)
+        sum += w.confidence;
+    return sum / std::max<size_t>(1, l.words.size());
+}
+void prune(std::vector<OcrBlock>& lines) {
+    lines.erase(std::remove_if(lines.begin(), lines.end(), [](auto& l) { return l.words.empty(); }),
+                lines.end());
+}
+
+// Detect long groups of strokes on each polarity independently of OCR boxes.
+struct Region {
+    cv::Rect rect;
+    bool light;
+    float slope;
+};
+std::vector<Region> regions(const cv::Mat& gray) {
+    std::vector<Region> result;
+    cv::Mat bg;
+    cv::GaussianBlur(gray, bg, {}, std::clamp(gray.cols / 170., 4., 14.));
+    for (bool light : {true, false}) {
+        cv::Mat mask = light ? ((gray - bg > 34) & (bg < 165)) : ((bg - gray > 36) & (bg > 105));
+        cv::Mat closed;
+        cv::morphologyEx(mask, closed, cv::MORPH_CLOSE,
+                         cv::getStructuringElement(
+                             cv::MORPH_RECT, {std::max(5, gray.cols / 40), std::max(3, gray.rows / 110)}));
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(closed, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        for (auto& c : contours) {
+            auto r = cv::boundingRect(c);
+            if (r.width < gray.cols * .08 || r.height < gray.rows * .012 || r.height > gray.rows * .13 ||
+                r.width < 2 * r.height || r.width > gray.cols * .98)
+                continue;
+            std::vector<cv::Point> pts;
+            cv::findNonZero(mask(r), pts);
+            if (pts.size() < r.area() * .04 || pts.size() > r.area() * .75)
+                continue;
+            cv::Vec4f line;
+            cv::fitLine(pts, line, cv::DIST_L2, 0, .01, .01);
+            if (std::abs(line[1]) > .13 * std::abs(line[0]))
+                continue;
+            result.push_back({r, light, line[1] / line[0]});
+        }
+    }
+    std::stable_sort(result.begin(), result.end(), [](auto& a, auto& b) {
+        return a.light != b.light ? a.light > b.light : a.rect.y < b.rect.y;
+    });
+    return result;
+}
+
+OcrBlock readRegion(tesseract::TessBaseAPI& api, const cv::Mat& gray, const Region& region, bool contrast) {
+    auto r = pad(region.rect, std::max(8, gray.cols / 125), gray.size());
+    cv::Mat m = cv::getRotationMatrix2D(cv::Point2f(r.width * .5, r.height * .5),
+                                        std::atan(region.slope) * 180 / CV_PI, 1);
+    cv::Mat crop, inv;
+    cv::warpAffine(gray(r), crop, m, r.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    cv::invertAffineTransform(m, inv);
+    if (contrast) {
+        cv::Mat bg;
+        cv::GaussianBlur(crop, bg, {}, std::clamp(gray.cols / 170., 4., 14.));
+        cv::Mat strokes = region.light ? crop - bg : bg - crop;
+        cv::threshold(strokes, crop, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+    } else if (region.light)
+        cv::bitwise_not(crop, crop);
+    api.SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+    api.SetVariable("thresholding_method", "0");
+    api.SetImage(crop.data, crop.cols, crop.rows, 1, static_cast<int>(crop.step));
+    api.SetSourceResolution(150);
+    OcrBlock line;
+    line.light = region.light;
+    if (api.Recognize(nullptr) != 0)
+        return line;
+    std::unique_ptr<tesseract::ResultIterator> it(api.GetIterator());
+    if (!it)
+        return line;
+    constexpr auto level = tesseract::RIL_WORD;
+    do {
+        std::unique_ptr<char[]> text(it->GetUTF8Text(level));
+        int l, t, x, y;
+        if (!text || !text[0] || !it->BoundingBox(level, &l, &t, &x, &y))
+            continue;
+        if (it->Confidence(level) < 20 && std::string(text.get()).size() <= 2)
+            continue;
+        std::vector<cv::Point> pts{{l, t}, {x - 1, t}, {l, y - 1}, {x - 1, y - 1}};
+        cv::transform(pts, pts, inv);
+        cv::Rect b = (cv::boundingRect(pts) + r.tl()) & cv::Rect({}, gray.size());
+        if (b.area())
+            line.words.push_back({text.get(), bounds(b), it->Confidence(level)});
+    } while (it->Next(level));
+    return line;
+}
+
+void recoverLines(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
+    for (auto& region : regions(gray)) {
+        if (out.retries >= retryLimit - 3)
+            break;
+        const auto r = region.rect;
+        double covered = 0;
+        for (auto& line : out.blocks)
+            for (auto& w : line.words) {
+                if (w.confidence >= 60)
+                    covered += (r & box(w)).area();
+            }
+        if (!region.light && covered > r.area() * .14)
+            continue;
+        if (!region.light && r.width < gray.cols * .16)
+            continue;
+        if (region.light && r.width < gray.cols * .16 && covered > r.area() * .35)
+            continue;
+        ++out.retries;
+        auto best = readRegion(api, gray, region, region.light);
+        if (confidence(best) < 75 && out.retries < retryLimit - 3) {
+            ++out.retries;
+            auto alt = readRegion(api, gray, region, !region.light);
+            if (confidence(alt) > confidence(best))
+                best = std::move(alt);
+        }
+        if (confidence(best) < 68 || best.words.size() < 2 || extent(best).width < r.width * .55)
+            continue;
+        if (!region.light && covered > 0 && confidence(best) < 84)
+            continue;
+        // Only replace words in the same physical line, not the other column.
+        for (auto& line : out.blocks) {
+            auto& words = line.words;
+            words.erase(std::remove_if(words.begin(), words.end(),
+                                       [&](const OcrWord& word) {
+                                           const auto b = box(word);
+                                           return (r & b).area() > .22 * b.area() &&
+                                                  std::abs(center(b) - center(r)) < .8 * r.height;
+                                       }),
+                        words.end());
+        }
+        if (region.light && r.y < gray.rows * .45 && r.width > gray.cols * .3) {
+            best.kind = BlockKind::Heading;
+            // Keep punctuation attached to text. Reject isolated panel sides.
+            auto& w = best.words;
+            while (w.size() > 2 && w.front().bounds.width < r.height * .16 &&
+                   w[1].bounds.x - box(w[0]).br().x > r.height * .35)
+                w.erase(w.begin());
+            for (size_t i = 2; i < w.size(); ++i) {
+                if (w[i].bounds.x - box(w[i - 1]).br().x > r.height * 1.35 &&
+                    std::all_of(w.begin() + i, w.end(), [](auto& v) {
+                        return v.text.size() == 1 &&
+                               (v.confidence < 55 || v.bounds.width < 10 || v.text == "`");
+                    })) {
+                    w.resize(i);
+                    break;
+                }
+            }
+        }
+        out.decisions.push_back(region.light ? "recovered light line" : "recovered uncovered line");
+        out.blocks.push_back(std::move(best));
+    }
+    prune(out.blocks);
+}
+
+void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, bool definition = false) {
+    const auto& full = page.fullSize;
+    const double sx = double(page.pixels.cols) / full.cols, sy = double(page.pixels.rows) / full.rows;
+    cv::Rect b(cvRound(f.box.x * sx), cvRound(f.box.y * sy), cvRound(f.box.width * sx),
+               cvRound(f.box.height * sy));
+    OcrBlock* target = nullptr;
+    double best = 0;
+    for (auto& l : out.blocks) {
+        if (l.light)
+            continue;
+        for (const auto& w : l.words) {
+            const auto r = box(w);
+            const double area = (b & r).area();
+            if (area > best && area > .24 * r.area()) {
+                target = &l;
+                best = area;
+            }
+        }
+    }
+    if (definition && (!target || target->words.size() < 2 || b.x > extent(*target).x + 4 * b.height))
+        return;
+    if (!target) {
+        out.blocks.emplace_back();
+        target = &out.blocks.back();
+    }
+    OcrWord replacement{f.base, bounds(b), 0, WordKind::Formula, f.exponent, {}, {}, f.reason};
+    for (auto& line : out.blocks) {
+        auto& words = line.words;
+        words.erase(std::remove_if(words.begin(), words.end(),
+                                   [&](const OcrWord& w) {
+                                       const auto r = box(w);
+                                       if ((r & b).area() <= .24 * r.area())
+                                           return false;
+                                       if (r.br().x >= b.br().x - 3) {
+                                           const auto last = w.text.find_last_not_of(").,;:!?");
+                                           if (last != std::string::npos && last + 1 < w.text.size())
+                                               replacement.suffix = w.text.substr(last + 1);
+                                       }
+                                       return true;
+                                   }),
+                    words.end());
+    }
+    if (f.review) {
+        replacement.kind = WordKind::Review;
+        replacement.text = "[?]";
+        auto area = pad(f.box, std::max(2, f.box.height / 10), full.size());
+        cv::imencode(".png", full(area), replacement.crop);
+    }
+    target->words.push_back(std::move(replacement));
+    std::stable_sort(target->words.begin(), target->words.end(),
+                     [](auto& a, auto& b) { return a.bounds.x < b.bounds.x; });
+    if (target->words.size() == 1 && !definition)
+        target->kind = BlockKind::DisplayMath;
+    prune(out.blocks);
+}
+
+void clean(OcrResult& out) {
+    for (auto& line : out.blocks) {
+        auto& words = line.words;
+        auto r = extent(line);
+        bool edge = r.y < out.imageHeight * .07 || r.br().y > out.imageHeight * .91;
+        if (edge && confidence(line) < 40 &&
+            (r.width > out.imageWidth * .4 || r.height < out.imageHeight * .02) &&
+            std::all_of(words.begin(), words.end(), [](auto& w) { return w.kind == WordKind::Text; })) {
+            out.decisions.push_back("low-confidence frame line");
+            words.clear();
+            continue;
+        }
+        words.erase(std::remove_if(words.begin(), words.end(),
+                                   [&](auto& w) {
+                                       if (w.kind != WordKind::Text)
+                                           return false;
+                                       auto b = box(w);
+                                       bool lineArtifact = b.width > 10 * b.height && w.confidence < 42 &&
+                                                           (w.text.find("——") != std::string::npos ||
+                                                            w.text.find("___") != std::string::npos);
+                                       if (lineArtifact)
+                                           out.decisions.push_back("decorative rule");
+                                       return lineArtifact;
+                                   }),
+                    words.end());
+    }
+    prune(out.blocks);
+}
+
+void markers(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
+    for (auto& line : out.blocks) {
+        if (line.words.size() < 2 || line.light)
+            continue;
+        auto& word = line.words.front();
+        auto r = box(word);
+        if (word.kind != WordKind::Text || r.width < .7 * r.height || r.width > 1.45 * r.height ||
+            r.height < 14 || r.width > gray.cols * .08 || line.words[1].bounds.x < r.br().x)
+            continue;
+        const auto outer = pad(r, r.height / 4, gray.size());
+        if (cv::mean(gray(outer))[0] - cv::mean(gray(r))[0] < 22)
+            continue;
+        if (std::none_of(out.blocks.begin(), out.blocks.end(), [&](auto& other) {
+                if (&other == &line || other.words.size() < 2)
+                    return false;
+                auto a = box(other.words.front());
+                return std::abs(a.x - r.x) < r.width * .45 && std::abs(a.width - r.width) < .35 * r.width;
+            }))
+            continue;
+        line.kind = BlockKind::Item;
+        word.text = "•";
+        cv::Rect inner(r.x + r.width * .21, r.y + r.height * .17, r.width * .58, r.height * .66);
+        cv::Mat digit;
+        cv::resize(gray(inner), digit, {136, 160}, 0, 0, cv::INTER_CUBIC);
+        double lo, hi;
+        cv::minMaxLoc(digit, &lo, &hi);
+        if (hi - lo < 82 || out.retries >= retryLimit)
+            continue;
+        cv::threshold(digit, digit, lo + .65 * (hi - lo), 255, cv::THRESH_BINARY_INV);
+        api.SetPageSegMode(tesseract::PSM_SINGLE_CHAR);
+        api.SetVariable("tessedit_char_whitelist", "0123456789");
+        api.SetImage(digit.data, digit.cols, digit.rows, 1, static_cast<int>(digit.step));
+        ++out.retries;
+        std::unique_ptr<char[]> number(api.GetUTF8Text());
+        api.SetVariable("tessedit_char_whitelist", "");
+        if (number && number[0] >= '0' && number[0] <= '9' && number[1] == '\n')
+            word.text = std::string(1, number[0]) + ".";
+    }
+}
+
+// A persistent gutter with at least two lines on each side distinguishes
+// columns from centered headings or an isolated short line.
+void orderBlocks(std::vector<OcrBlock>& blocks, int width) {
+    std::stable_sort(blocks.begin(), blocks.end(),
+                     [](auto& a, auto& b) { return center(extent(a)) < center(extent(b)); });
+    auto start = blocks.begin();
+    while (start != blocks.end()) {
+        auto side = [width](const OcrBlock& b) {
+            auto r = extent(b);
+            if (r.br().x < width * .48)
+                return 1;
+            if (r.x > width * .52)
+                return 2;
+            return 0;
+        };
+        auto end = std::find_if(start, blocks.end(), [&](auto& b) { return !side(b); });
+        auto left = std::count_if(start, end, [&](auto& b) { return side(b) == 1; });
+        if (left >= 2 && end - start - left >= 2) {
+            for (auto it = start; it != end; ++it)
+                it->column = side(*it);
+            std::stable_sort(start, end, [](auto& a, auto& b) { return a.column < b.column; });
+        }
+        if (end == blocks.end())
+            break;
+        start = end + 1;
+    }
+    // Merge consecutive lines of a light heading only when their gap is small.
+    for (size_t i = 1; i < blocks.size();) {
+        auto& a = blocks[i - 1];
+        auto& b = blocks[i];
+        if (a.kind == BlockKind::Heading && b.kind == a.kind && b.column == a.column &&
+            extent(b).y - extent(a).br().y < 1.1 * extent(b).height) {
+            a.words.insert(a.words.end(), b.words.begin(), b.words.end());
+            blocks.erase(blocks.begin() + i);
+        } else
+            ++i;
+    }
+}
+
+} // namespace
+
+std::string blockText(const OcrBlock& block) {
+    std::string text;
+    for (auto& w : block.words) {
+        if (!text.empty())
+            text += " ";
+        text += w.text;
+        if (!w.exponent.empty())
+            text += "^{" + w.exponent + "}";
+        text += w.suffix;
+    }
+    return text;
+}
+
+void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBaseAPI& api) {
+    prune(out.blocks);
+    cv::Mat full, gray;
+    cv::cvtColor(page.fullSize, full, cv::COLOR_BGR2GRAY);
+    cv::resize(full, gray, page.pixels.size(), 0, 0, cv::INTER_AREA);
+    auto math = findMath(full);
+    if (!math.hasAtlas)
+        out.decisions.push_back("no math templates");
+    recoverLines(out, gray, api);
+    for (auto& f : math.formulas)
+        insertMath(out, page, f);
+    for (auto& f : math.definitions)
+        insertMath(out, page, f, true);
+    clean(out);
+    // Fallback for math-like regions the template parser could not resolve.
+    for (auto& line : out.blocks) {
+        if (line.kind != BlockKind::Body)
+            continue;
+        auto& words = line.words;
+        for (size_t i = 0; i < words.size(); ++i) {
+            if (words[i].kind != WordKind::Text)
+                continue;
+            const auto& t = words[i].text;
+            const bool number = t.find_first_of("0123456789") != std::string::npos;
+            auto op = [](const std::string& token) {
+                return token == "<" || token == ">" || token == "≤" || token == "≥";
+            };
+            const bool chain = number && i + 4 < words.size() && op(words[i + 1].text) &&
+                               op(words[i + 3].text) &&
+                               words[i + 4].text.find_first_of("0123456789") != std::string::npos;
+            const bool raised =
+                number && (t.find("”") != std::string::npos || t.find('"') != std::string::npos);
+            const bool special = t.find("√") != std::string::npos || t.find("≠") != std::string::npos ||
+                                 t.find("±") != std::string::npos;
+            if (!chain && !raised && !special)
+                continue;
+            size_t start = i, end = chain ? i + 4 : i;
+            if (raised && words.size() <= 3)
+                start = 0;
+            cv::Rect area;
+            for (size_t k = start; k <= end; ++k)
+                area |= box(words[k]);
+            OcrWord mark{"[?]", bounds(area), 0, WordKind::Review, {}, {}, {}, "ambiguous math in OCR"};
+            cv::imencode(".png", page.pixels(pad(area, 3, page.pixels.size())), mark.crop);
+            words.erase(words.begin() + start, words.begin() + end + 1);
+            words.insert(words.begin() + start, std::move(mark));
+            i = start;
+        }
+    }
+    markers(out, gray, api);
+    orderBlocks(out.blocks, out.imageWidth);
+    out.text.clear();
+    for (auto& l : out.blocks) {
+        out.text += blockText(l) + "\n";
+        out.words.insert(out.words.end(), l.words.begin(), l.words.end());
+    }
+}
+} // namespace lecture2pdf

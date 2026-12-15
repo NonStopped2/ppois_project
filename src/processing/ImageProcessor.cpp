@@ -240,7 +240,7 @@ ProcessedImage ImageProcessor::process(const cv::Mat& pixels) const {
     }
     const auto corners = findSlideCorners(pixels);
     const auto page = corners ? rectify(pixels, *corners) : pixels;
-    return {improveContrast(resizeForOcr(page)), corners.has_value()};
+    return {improveContrast(resizeForOcr(page)), corners.has_value(), page};
 }
 
 } // namespace lecture2pdf

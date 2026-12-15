@@ -19,6 +19,7 @@ private:
     // Leaves the recognized page in Tesseract for the PDF renderer.
     cv::Size recognizePage(const std::filesystem::path& path);
 
+    void recognizeFull(const ProcessedImage& page);
     tesseract::TessBaseAPI engine_;
     ImageProcessor processor_;
 };

@@ -2,6 +2,8 @@
 import io
 import re
 import struct
+import time
+from collections import deque
 import sys
 from pathlib import Path
 
@@ -294,6 +296,14 @@ def variants(crop, numeric=False):
 class Reader:
     def __init__(self):
         self.text = self.math = None
+        self.retries = deque()
+
+    def retry_available(self, now):
+        # Keep the first two passes available for later expressions on slow
+        # CPUs. Charge only extra passes, never reset at a request boundary.
+        while self.retries and self.retries[0][0] <= now - 25:
+            self.retries.popleft()
+        return sum(cost for _, cost in self.retries) < 5
 
     def formula(self, crop, hint, discover=False):
         expected = canonical(hint)
@@ -314,9 +324,16 @@ class Reader:
             base = scaled(crop)
             samples = (base.point(lambda v: 255 if v > t else 0) for t in (145, 165))
         for sample in samples:
+            extra = len(readings) >= 2
+            start = time.monotonic()
+            if extra and not self.retry_available(start):
+                break
             data = io.BytesIO()
             sample.save(data, "PNG")
             pred, _ = self.math(data.getvalue())
+            if extra:
+                end = time.monotonic()
+                self.retries.append((end, end - start))
             if discover:
                 readings.append(pred)
                 if len(readings) == 2:

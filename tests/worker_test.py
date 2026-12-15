@@ -35,6 +35,16 @@ class WorkerTests(unittest.TestCase):
         reader.math = Mock(return_value=("15^{m}", 0))
         self.assertEqual(reader.formula(Image.new("L", (30, 20)), "15^{n}"), "conflict")
 
+    def test_retries_do_not_starve_later_expressions(self):
+        reader = worker["Reader"]()
+        reader.retries.extend([(1, 3), (2, 2)])
+        self.assertFalse(reader.retry_available(25))
+        self.assertTrue(reader.retry_available(26))
+        reader.retries.append((worker["time"].monotonic(), 5))
+        reader.math = Mock(return_value=("???", 0))
+        self.assertFalse(reader.formula(Image.new("L", (120, 35)), "unknown", True))
+        self.assertEqual(reader.math.call_count, 2)
+
     def test_numeric_consistency(self):
         check = worker["checked_reading"]
         correct = r"\hat{a}=0,173+17,45-0,004=17,619."

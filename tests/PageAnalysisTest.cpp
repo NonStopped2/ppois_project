@@ -188,6 +188,18 @@ TEST(PageAnalysis, EngineReuseAfterInvalidImage) {
     ASSERT_TRUE(cv::imwrite(path.string(), im));
     EXPECT_NE(ocr.recognize(path).text.find("Clean Page"), std::string::npos);
 }
+TEST(PageAnalysis, ScriptDirectionIsPreservedInLinearText) {
+    auto power = word("17", 120, 100);
+    power.kind = WordKind::Formula;
+    power.exponent = "p";
+    auto sub = word("x", 240, 100);
+    sub.kind = WordKind::Formula;
+    sub.exponent = "3";
+    sub.subscript = true;
+    sub.suffix = ".";
+    EXPECT_EQ(blockText({{power, sub}}), "17^{p} x_{3}.");
+}
+
 TEST(PageAnalysis, TextOnlyEngineAndInlineReview) {
     struct Fake final : IOcrEngine {
         OcrResult recognize(const std::filesystem::path& path) override {

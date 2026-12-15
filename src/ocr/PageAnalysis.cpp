@@ -189,6 +189,48 @@ void recoverLines(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& a
     prune(out.blocks);
 }
 
+// A short Latin token embedded between Cyrillic words can be a real acronym.
+// Re-read the whole line and accept only a visually equivalent alternative
+// backed by the same surrounding words, never transliterate the OCR output.
+void retryMixedScript(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
+    auto cyrillic = [](const std::string& s) { return s.find_first_of("\xd0\xd1") != std::string::npos; };
+    const std::string latin = "ABCEHKMOPTX";
+    const std::vector<std::string> similar = {"а", "в", "с", "е", "н", "к", "м", "о", "р", "т", "х"};
+    for (auto& line : out.blocks) {
+        if (out.retries >= retryLimit)
+            return;
+        auto& words = line.words;
+        if (line.light || words.size() < 3)
+            continue;
+        for (size_t i = 1; i + 1 < words.size(); ++i) {
+            auto& w = words[i];
+            if (w.kind != WordKind::Text || !cyrillic(words[i - 1].text) || !cyrillic(words[i + 1].text))
+                continue;
+            const auto count = w.text.find_first_not_of(latin);
+            const size_t n = count == std::string::npos ? w.text.size() : count;
+            if (n < 2 || n > 6 || w.text.find_first_not_of(",.!?;:", n) != std::string::npos)
+                continue;
+            ++out.retries;
+            auto alt = readRegion(api, gray, {extent(line), false, 0}, false);
+            if (alt.words.size() != words.size())
+                break;
+            const auto& candidate = alt.words[i];
+            if (candidate.confidence < 85 || alt.words[i - 1].text != words[i - 1].text ||
+                alt.words[i + 1].text != words[i + 1].text ||
+                (box(w) & box(candidate)).area() < .6 * box(w).area())
+                break;
+            std::string shape;
+            for (size_t k = 0; k < n; ++k)
+                shape += similar[latin.find(w.text[k])];
+            if (candidate.text == shape + w.text.substr(n)) {
+                w = candidate;
+                out.decisions.push_back("mixed script: matching glyphs on line retry");
+            }
+            break;
+        }
+    }
+}
+
 void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, bool definition = false) {
     const auto& full = page.fullSize;
     const double sx = double(page.pixels.cols) / full.cols, sy = double(page.pixels.rows) / full.rows;
@@ -249,8 +291,27 @@ void clean(OcrResult& out) {
     for (auto& line : out.blocks) {
         auto& words = line.words;
         auto r = extent(line);
+        // A re-read banner can leave an isolated piece of the panel edge.
+        if (!line.light && confidence(line) < 35 && words.size() <= 2 &&
+            std::all_of(words.begin(), words.end(),
+                        [](auto& w) {
+                            return w.kind == WordKind::Text && w.text.size() == 1 &&
+                                   (w.bounds.width > 1.8 * w.bounds.height || w.text == "\\");
+                        }) &&
+            std::any_of(out.blocks.begin(), out.blocks.end(), [&](auto& b) {
+                if (b.kind != BlockKind::Heading || !b.light)
+                    return false;
+                const auto title = extent(b);
+                return std::abs(center(title) - center(r)) < .45 * title.height &&
+                       r.x - title.br().x > title.height * 1.5;
+            })) {
+            out.decisions.push_back("isolated panel edge beside heading");
+            words.clear();
+            continue;
+        }
         bool edge = r.y < out.imageHeight * .07 || r.br().y > out.imageHeight * .91;
         if (edge && confidence(line) < 40 &&
+            (words.size() >= 3 || (r.width > out.imageWidth * .92 && r.width > 18 * r.height)) &&
             (r.width > out.imageWidth * .4 || r.height < out.imageHeight * .02) &&
             std::all_of(words.begin(), words.end(), [](auto& w) { return w.kind == WordKind::Text; })) {
             out.decisions.push_back("low-confidence frame line");
@@ -280,8 +341,14 @@ void markers(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
             continue;
         auto& word = line.words.front();
         auto r = box(word);
+        const bool split = r.width < .7 * r.height && line.words.size() > 2 &&
+                           line.words[1].kind == WordKind::Text &&
+                           line.words[1].bounds.width < .5 * r.height &&
+                           std::abs(line.words[1].bounds.y - r.y) < .2 * r.height;
+        if (split)
+            r |= box(line.words[1]);
         if (word.kind != WordKind::Text || r.width < .7 * r.height || r.width > 1.45 * r.height ||
-            r.height < 14 || r.width > gray.cols * .08 || line.words[1].bounds.x < r.br().x)
+            r.height < 14 || r.width > gray.cols * .08 || line.words[split ? 2 : 1].bounds.x < r.br().x)
             continue;
         const auto outer = pad(r, r.height / 4, gray.size());
         if (cv::mean(gray(outer))[0] - cv::mean(gray(r))[0] < 22)
@@ -294,15 +361,36 @@ void markers(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
             }))
             continue;
         line.kind = BlockKind::Item;
+        if (split) {
+            line.words.erase(line.words.begin() + 1);
+            word.bounds = bounds(r);
+        }
         word.text = "•";
         cv::Rect inner(r.x + r.width * .21, r.y + r.height * .17, r.width * .58, r.height * .66);
         cv::Mat digit;
         cv::resize(gray(inner), digit, {136, 160}, 0, 0, cv::INTER_CUBIC);
         double lo, hi;
         cv::minMaxLoc(digit, &lo, &hi);
-        if (hi - lo < 82 || out.retries >= retryLimit)
+        if (hi - lo < 100 || out.retries >= retryLimit)
             continue;
         cv::threshold(digit, digit, lo + .65 * (hi - lo), 255, cv::THRESH_BINARY_INV);
+        // A highlight on a solid bullet is smaller than the numeral.
+        cv::Mat labels, stats, centers;
+        const int count = cv::connectedComponentsWithStats(255 - digit, labels, stats, centers);
+        int largest = 0;
+        for (int i = 1; i < count; ++i)
+            if (!largest || stats.at<int>(i, cv::CC_STAT_AREA) > stats.at<int>(largest, cv::CC_STAT_AREA))
+                largest = i;
+        if (!largest || stats.at<int>(largest, cv::CC_STAT_HEIGHT) < digit.rows * .43)
+            continue;
+        cv::Mat stroke = labels == largest;
+        cv::Rect ink = cv::boundingRect(stroke);
+        cv::Mat columns;
+        cv::reduce(stroke(ink), columns, 0, cv::REDUCE_SUM, CV_32S);
+        double stem;
+        cv::minMaxLoc(columns, nullptr, &stem);
+        // A narrow glyph with a continuous vertical stem cannot be a diagonal seven.
+        const bool straight = stem / 255. >= .90 * ink.height && ink.width < .7 * ink.height;
         api.SetPageSegMode(tesseract::PSM_SINGLE_CHAR);
         api.SetVariable("tessedit_char_whitelist", "0123456789");
         api.SetImage(digit.data, digit.cols, digit.rows, 1, static_cast<int>(digit.step));
@@ -310,7 +398,7 @@ void markers(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
         std::unique_ptr<char[]> number(api.GetUTF8Text());
         api.SetVariable("tessedit_char_whitelist", "");
         if (number && number[0] >= '0' && number[0] <= '9' && number[1] == '\n')
-            word.text = std::string(1, number[0]) + ".";
+            word.text = std::string(1, number[0] == '7' && straight ? '1' : number[0]) + ".";
     }
 }
 
@@ -373,15 +461,18 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     cv::Mat full, gray;
     cv::cvtColor(page.fullSize, full, cv::COLOR_BGR2GRAY);
     cv::resize(full, gray, page.pixels.size(), 0, 0, cv::INTER_AREA);
-    auto math = findMath(full);
+    // Bound CV_32F mean and connected component label buffers for camera originals.
+    const bool large = full.total() > 6000000;
+    auto math = findMath(large ? gray : full);
+    full.release();
     if (!math.hasAtlas)
         out.decisions.push_back("no math templates");
     recoverLines(out, gray, api);
+    const ProcessedImage source{page.pixels, page.perspectiveCorrected, large ? page.pixels : page.fullSize};
     for (auto& f : math.formulas)
-        insertMath(out, page, f);
+        insertMath(out, source, f);
     for (auto& f : math.definitions)
-        insertMath(out, page, f, true);
-    clean(out);
+        insertMath(out, source, f, true);
     // Fallback for math-like regions the template parser could not resolve.
     for (auto& line : out.blocks) {
         if (line.kind != BlockKind::Body)
@@ -398,15 +489,24 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             const bool chain = number && i + 4 < words.size() && op(words[i + 1].text) &&
                                op(words[i + 3].text) &&
                                words[i + 4].text.find_first_of("0123456789") != std::string::npos;
-            const bool raised =
-                number && (t.find("”") != std::string::npos || t.find('"') != std::string::npos);
-            const bool special = t.find("√") != std::string::npos || t.find("≠") != std::string::npos ||
-                                 t.find("±") != std::string::npos;
+            const bool raised = number && t.find("“") == std::string::npos && t.front() != '"' &&
+                                (t.find("”") != std::string::npos || t.find('"') != std::string::npos);
+            // Unicode superscript and subscript digits, including legacy Latin-1 forms.
+            static const char* indices[] = {"¹", "²", "³", "⁰", "ⁱ", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹",
+                                            "ⁿ", "₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"};
+            const bool index = std::any_of(std::begin(indices), std::end(indices),
+                                           [&](const char* v) { return t.find(v) != std::string::npos; });
+            const bool special = index || t.find("√") != std::string::npos ||
+                                 t.find("≠") != std::string::npos || t.find("±") != std::string::npos ||
+                                 t.find("≤") != std::string::npos || t.find("≥") != std::string::npos;
             if (!chain && !raised && !special)
                 continue;
             size_t start = i, end = chain ? i + 4 : i;
-            if (raised && words.size() <= 3)
+            if ((raised || special) && words.size() <= 3 &&
+                std::all_of(words.begin(), words.end(), [](auto& w) { return w.kind == WordKind::Text; })) {
                 start = 0;
+                end = words.size() - 1;
+            }
             cv::Rect area;
             for (size_t k = start; k <= end; ++k)
                 area |= box(words[k]);
@@ -417,7 +517,9 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             i = start;
         }
     }
+    clean(out);
     markers(out, gray, api);
+    retryMixedScript(out, gray, api);
     orderBlocks(out.blocks, out.imageWidth);
     out.text.clear();
     for (auto& l : out.blocks) {

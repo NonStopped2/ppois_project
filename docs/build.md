@@ -31,7 +31,7 @@ brew install cmake pkg-config opencv tesseract tesseract-lang poppler pango cair
 Ubuntu / Debian:
 
 ```sh
-sudo apt install build-essential cmake git pkg-config libopencv-dev libpango1.0-dev fonts-dejavu-core libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils
+sudo apt install build-essential cmake git pkg-config libopencv-dev libpango1.0-dev fonts-dejavu-core fonts-lmodern fonts-liberation2 python3-pil libtesseract-dev libleptonica-dev tesseract-ocr-eng tesseract-ocr-rus poppler-utils
 ```
 
 ```sh
@@ -56,6 +56,64 @@ DocumentService для импорта страниц и генерации. За
 Нативная Windows-сборка PDF-адаптера пока не настроена: он использует pkg-config
 и узкосимвольный файловый API Tesseract/Leptonica. Для эксперимента используйте WSL.
 Core не зависит от этого ограничения.
+
+## Диагностика распознавания
+
+Для генерации шаблонов при сборке нужны Python 3 с Pillow (от 9.1) и семейства
+Latin Modern, Latin Modern Math, Liberation Serif и DejaVu Sans. На Linux корень
+по умолчанию `/usr/share`. На macOS передайте CMake
+`-DLECTURE2PDF_FONT_ROOT=/path/to/share -DPython3_EXECUTABLE=/path/to/python3`.
+Ожидаемая структура каталогов указана в [make_atlas.py](../tools/make_atlas.py).
+Если шрифт или Pillow отсутствует, сборка продолжится с пустым набором шаблонов.
+После установки зависимостей используйте новый каталог сборки. Проверьте, что
+`math_samples.inc` непустой и тест `FindsMathEvenWithNoOcrWordsAndRestoresScale`
+выполнился. При запуске бота Python не требуется.
+
+Для приватной проверки выберите **новый** каталог вне репозитория.
+
+```sh
+export OMP_THREAD_LIMIT=1
+./build-pdf/lecture2pdf_inspect --diagnose ../ocr-review slide1.jpg slide2.jpg
+pdftotext -layout notes.pdf -
+pdfimages -list notes.pdf
+pdftoppm -r 150 -png notes.pdf ../ocr-review/render
+```
+
+Диагностика создаёт файлы с исходной расшифровкой, выровненной страницей,
+версией для OCR, рамками, текстом и JSON с решениями по каждому слайду.
+Координаты относятся к изображению `-page.png` после коррекции геометрии.
+Файлы могут содержать личные данные. Обычная генерация не создаёт их.
+
+Базовый проход использует PSM_AUTO. В текстовых режимах допускается до 12
+дополнительных вызовов на страницу, до двух на проблемную строку. Светлые буквы
+ищутся по разности с локальным фоном. Для математики используются три маски
+с порогами 20, 23, 26 и сравнение компонент с шаблонами 24 × 24. На кадрах
+больше 6 Мп анализ выполняется на уменьшенной странице. Проверяются простые
+степени с числовым основанием и цепочки сравнений. Слитные знаки, рукопись,
+дроби, таблицы и индексы могут распознаваться неверно или остаться незамеченными.
+Без шаблонов пометка возможна только при наличии признаков формулы в тексте.
+При копировании из «Конспекта» положение верхнего индекса может потеряться.
+В «Только текст» степень записана как `12^{b}`. «Оригинал» сохраняет
+полноформатный слой Tesseract без повторных локальных проходов.
+
+### Необязательный эксперимент на CPU
+
+[check_formulas.py](../tools/check_formulas.py) сравнивает три варианта контраста
+на автоматически найденных областях. Запускайте его отдельно от бота.
+Понадобятся Python 3.12 и четыре локальных файла из
+[релиза RapidLaTeXOCR](https://github.com/RapidAI/RapidLaTeXOCR/releases/tag/v0.0.0)
+в одном каталоге — `encoder.onnx`, `decoder.onnx`, `image_resizer.onnx`, `tokenizer.json`.
+Проверяйте источник и лицензии весов перед распространением.
+
+```sh
+python3.12 -m venv ../ocr-venv
+../ocr-venv/bin/python -m pip install rapid-latex-ocr==0.0.9 requests
+../ocr-venv/bin/python tools/check_formulas.py ../ocr-review /path/to/models
+```
+
+Скрипт выдаёт варианты LaTeX в stdout без изменения страниц и PDF.
+Он требует локальные веса, не отправляет снимки на сервер и не запускает TeX.
+Сравните кандидатов с вырезками вручную. Даже одинаковые ответы могут быть ошибочны.
 
 ## Telegram-бот
 

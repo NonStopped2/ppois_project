@@ -22,6 +22,39 @@ class WorkerTests(unittest.TestCase):
         for token in [r"\input{file}", r"\frac{3}{2}", "a×15^{p}...", "2≤|c<19", "12°"]:
             self.assertFalse(canon(token))
 
+    def test_equation_without_template(self):
+        reader = worker["Reader"]()
+        value = r"\delta(\hat{x})=\frac{\Delta(\hat{x})}{|\hat{x}|}"
+        reader.math = Mock(return_value=(value, 0))
+        result = reader.formula(Image.new("L", (110, 30)), "unreadable", discover=True)
+        self.assertEqual(result, "δ(x̂)=⟦Δ(x̂)∕|x̂|⟧")
+        self.assertEqual(reader.math.call_count, 2)
+
+    def test_strong_geometry_can_be_challenged(self):
+        reader = worker["Reader"]()
+        reader.math = Mock(return_value=("15^{m}", 0))
+        self.assertEqual(reader.formula(Image.new("L", (30, 20)), "15^{n}"), "conflict")
+
+    def test_numeric_consistency(self):
+        check = worker["checked_reading"]
+        correct = r"\hat{a}=0,173+17,45-0,004=17,619."
+        self.assertEqual(check(correct, correct, correct), "â=0,173+17,45−0,004=17,619.")
+        self.assertEqual(check("x_2=0.734", "x_{2}=0,734", "12 = 0,734"), "x₂=0,734")
+        for a, b, context in [
+            ("a=2,00", "a=2,77", "a=2,77"), ("x=2,00", "x=2,00", "x=2,77"),
+            ("2+2=5", "2+2=5", "2+2=5"), ("2+2=5", "2+2=5", "2+2=4"),
+            ("0,01+0,0001+0,0001=0,01011",)*3,
+            ("3.75", "3.75", "x = 3.75"),
+            ("1+1=2", "1+1=2", "1+1=3"),
+        ]:
+            self.assertFalse(check(a, b, context), a)
+
+    def test_unsupported_is_not_executed(self):
+        parse = worker["expression"]
+        for text in [r"\input{file}", r"\frac{1}{", r"\frac{\sin x}{x}", r"\write18{bad}",
+                     r"\frac{\hat{x}}{y", r"\left|\hat{x}", "a=b+", "⟦x∕y⟧", "a" * 1500]:
+            self.assertFalse(parse(text), text)
+
     def test_disagreeing_readings(self):
         reader = worker["Reader"]()
         reader.math = Mock(side_effect=[("15^{n}", 0), ("15^{m}", 0)])

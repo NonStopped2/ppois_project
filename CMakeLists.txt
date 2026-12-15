@@ -45,6 +45,7 @@ if(LECTURE2PDF_WITH_TESSERACT)
     add_library(lecture2pdf_tesseract
         "${samples}"
         src/ocr/LocalModels.cpp
+        src/ocr/SlideRegions.cpp
         src/ocr/FormulaRecognizer.cpp
         src/ocr/PageAnalysis.cpp
         src/ocr/TesseractOcrEngine.cpp

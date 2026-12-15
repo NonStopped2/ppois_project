@@ -23,6 +23,27 @@ constexpr double bottom = height - margin;
 constexpr double titleSize = 17;
 constexpr double equationSize = 21;
 constexpr double bodySize = 12;
+// Normalize combining accents before styling. Keep thin spacing around
+// operators even on systems whose fallback font has tight math metrics.
+std::string mathSpacing(const std::string& value) {
+    auto* normalized = g_utf8_normalize(value.c_str(), -1, G_NORMALIZE_NFC);
+    if (!normalized)
+        return value;
+    std::string result;
+    for (auto* c = normalized; *c; c = g_utf8_next_char(c)) {
+        auto ch = g_utf8_get_char(c);
+        const bool op = ch == '=' || ch == '+' || ch == 0x2212 || ch == 0x00b1 || ch == 0x2264 ||
+                        ch == 0x2265 || ch == 0xb7;
+        if (op && !result.empty())
+            result += " ";
+        result.append(c, g_utf8_next_char(c) - c);
+        if ((op || ch == 0x302) && *g_utf8_next_char(c))
+            result += " ";
+    }
+    g_free(normalized);
+    return result;
+}
+
 void accent(cairo_t* cr) {
     cairo_set_source_rgb(cr, 0.05, 0.35, 0.32);
 }
@@ -33,7 +54,7 @@ void rule(cairo_t* cr, double x, double y, double length) {
 }
 
 // Pango owns the surface for as long as a line (including a layout copy) needs it.
-PangoAttribute* reviewShape(const std::vector<unsigned char>& png, double size) {
+PangoAttribute* reviewShape(const std::vector<unsigned char>& png, double size, bool display) {
     struct Stream {
         const unsigned char* bytes;
         size_t remaining;
@@ -54,7 +75,7 @@ PangoAttribute* reviewShape(const std::vector<unsigned char>& png, double size) 
     }
     const double ratio =
         double(cairo_image_surface_get_width(surface)) / cairo_image_surface_get_height(surface);
-    const double h = std::min(size * 1.65, (width - 2 * margin - 20) / ratio);
+    const double h = std::min(size * (display ? 4.35 : 1.65), (width - 2 * margin - 32) / ratio);
     PangoRectangle shape{0, int(-.78 * h * PANGO_SCALE), int(h * ratio * PANGO_SCALE), int(h * PANGO_SCALE)};
     return pango_attr_shape_new_with_data(
         &shape, &shape, surface,
@@ -211,11 +232,95 @@ class PageWriter {
         y_ += heading || display ? 11 : itemTitle ? 2 : 6;
     }
 
+    // The worker sends only single-level, validated fractions. Measure the
+    // numerator and denominator separately, then paint real searchable glyphs.
+    bool equation(const std::string& value) {
+        struct Part {
+            std::string top, bottom;
+            double width;
+        };
+        std::vector<Part> parts;
+        auto measure = [&](const std::string& s) {
+            prepare(s, 18, false);
+            pango_layout_set_width(layout_.get(), -1);
+            int w;
+            pango_layout_get_size(layout_.get(), &w, nullptr);
+            return w / double(PANGO_SCALE);
+        };
+        double total = 0;
+        size_t pos = 0;
+        while (pos < value.size()) {
+            size_t start = value.find("⟦", pos);
+            if (start != pos) {
+                auto term = value.substr(pos, start - pos);
+                parts.push_back({term, {}, measure(term) + 6});
+                total += parts.back().width;
+            }
+            if (start == std::string::npos)
+                break;
+            auto slash = value.find("∕", start + 3);
+            auto end = value.find("⟧", start + 3);
+            if (slash == std::string::npos || end == std::string::npos || slash <= start + 3 ||
+                end <= slash + 3)
+                return false;
+            auto num = value.substr(start + 3, slash - start - 3),
+                 den = value.substr(slash + 3, end - slash - 3);
+            parts.push_back({num, den, std::max(measure(num), measure(den)) + 14});
+            total += parts.back().width;
+            pos = end + 3;
+        }
+        if (total <= 0)
+            return false;
+        const double scale = std::min(1., (width - 2 * margin - 28) / total);
+        if (scale < .62)
+            return false;
+        const double h = scale * 58 + 16;
+        if (y_ + h > bottom)
+            newPage();
+        auto* cr = context_.get();
+        cairo_save(cr);
+        cairo_set_source_rgb(cr, .943, .969, .963);
+        cairo_rectangle(cr, margin, y_, width - 2 * margin, h);
+        cairo_fill(cr);
+        accent(cr);
+        cairo_rectangle(cr, margin, y_, 2.5, h);
+        cairo_fill(cr);
+        cairo_translate(cr, (width - total * scale) / 2, y_ + h / 2);
+        cairo_scale(cr, scale, scale);
+        cairo_set_source_rgb(cr, .10, .145, .16);
+        double x = 0;
+        for (auto& part : parts) {
+            auto paint = [&](const std::string& s, double cy) {
+                auto w = measure(s);
+                int height;
+                pango_layout_get_size(layout_.get(), nullptr, &height);
+                cairo_move_to(cr, x + (part.width - w) / 2, cy - height / (2. * PANGO_SCALE));
+                pango_cairo_show_layout(cr, layout_.get());
+            };
+            if (part.bottom.empty())
+                paint(part.top, 0);
+            else {
+                paint(part.top, -14);
+                paint(part.bottom, 14);
+                cairo_rectangle(cr, x + 3, -.55, part.width - 6, 1.1);
+                cairo_fill(cr);
+            }
+            x += part.width;
+        }
+        cairo_restore(cr);
+        y_ += h + 10;
+        return true;
+    }
+
     void block(const OcrBlock& b, size_t slide) {
         std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attrs(pango_attr_list_new(),
                                                                                pango_attr_list_unref);
         const bool heading = notes_ && b.kind == BlockKind::Heading;
         const bool display = notes_ && b.kind == BlockKind::DisplayMath;
+        if (display && b.words.size() == 1 && b.words.front().kind == WordKind::Formula &&
+            b.words.front().text.find("⟦") != std::string::npos &&
+            equation(mathSpacing(b.words.front().text)))
+            return;
         const bool bullet = notes_ && b.kind == BlockKind::Item && b.words.front().text == "•";
         const double size = heading ? titleSize : display ? equationSize : bodySize;
         std::string text;
@@ -229,7 +334,7 @@ class PageWriter {
             if (!text.empty())
                 text += ' ';
             if (w.kind == WordKind::Review) {
-                auto* shape = notes_ && !w.crop.empty() ? reviewShape(w.crop, size) : nullptr;
+                auto* shape = notes_ && !w.crop.empty() ? reviewShape(w.crop, size, display) : nullptr;
                 if (shape) {
                     const auto start = text.size();
                     text += "\uFFFC";
@@ -240,12 +345,26 @@ class PageWriter {
                     text += "[Формула на слайде " + std::to_string(slide) + " требует сверки]";
             } else {
                 const auto mathStart = text.size();
-                text += w.text;
+                auto term = w.text;
+                if (w.kind == WordKind::Formula) {
+                    for (auto& token : std::vector<std::pair<std::string, std::string>>{
+                             {"⟦", "("}, {"∕", ")/("}, {"⟧", ")"}}) {
+                        size_t pos = 0;
+                        while ((pos = term.find(token.first, pos)) != std::string::npos) {
+                            term.replace(pos, token.first.size(), token.second);
+                            pos += token.second.size();
+                        }
+                    }
+                }
+                if (notes_ && w.reason == "RapidLaTeXOCR agreement")
+                    term = mathSpacing(term);
+                text += term;
                 if (notes_ && w.kind == WordKind::Formula) {
                     style(pango_attr_family_new("DejaVu Serif"), mathStart);
                     // Italicise Latin variables, keeping operators and numerals upright.
                     for (size_t j = mathStart; j < text.size(); ++j) {
-                        if (text[j] >= 'a' && text[j] <= 'z') {
+                        if (text[j] >= 'a' && text[j] <= 'z' &&
+                            (j + 1 == text.size() || static_cast<unsigned char>(text[j + 1]) != 0xcc)) {
                             auto* italic = pango_attr_style_new(PANGO_STYLE_ITALIC);
                             italic->start_index = j;
                             italic->end_index = j + 1;
@@ -265,7 +384,7 @@ class PageWriter {
                     } else
                         text += (w.subscript ? "_{" : "^{") + w.exponent + "}";
                 }
-                if (notes_ && w.kind == WordKind::Formula) {
+                if (notes_ && w.kind == WordKind::Formula && term.size() < 35) {
                     style(pango_attr_allow_breaks_new(false), mathStart);
                 }
             }
@@ -360,6 +479,19 @@ void TextPdfBackend::write(const Document& document, const std::filesystem::path
             auto& blocks = result.blocks;
             if (notes && blocks.front().kind == BlockKind::Heading)
                 previousTitle = blockText(blocks.front());
+            // A dark banner can lose its leading number on just one frame.
+            // Suppress a repeat only for a long exact suffix with no new number.
+            if (notes && lastTitle.size() > 55 && blocks.size() > 1) {
+                auto title = blockText(blocks.front());
+                auto after = title.find(' ');
+                if (title == lastTitle ||
+                    (after < 16 && !title.empty() && title.find_first_of("0123456789") == std::string::npos &&
+                     blocks.front().words.front().confidence < 55 && title.size() - after > 45 &&
+                     lastTitle.size() >= title.size() - after &&
+                     lastTitle.compare(lastTitle.size() - (title.size() - after), title.size() - after, title,
+                                       after) == 0))
+                    previousTitle = lastTitle;
+            }
             for (size_t i = 0; i < blocks.size(); ++i) {
                 auto& b = blocks[i];
                 if (b.words.empty() ||

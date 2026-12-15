@@ -32,14 +32,115 @@ def canonical(value):
     return ""
 
 
+# This is a closed alphabet, not an interpreter. Preserve grouping when flattening
+# fractions for text export. Braces that we do not understand fail closed.
+SYMBOLS = {
+    "Delta": "Δ", "delta": "δ", "alpha": "α", "beta": "β", "gamma": "γ",
+    "theta": "θ", "pi": "π", "sigma": "σ", "lambda": "λ", "epsilon": "ε",
+    "le": "≤", "ge": "≥", "leqslant": "≤", "geqslant": "≥", "leq": "≤", "geq": "≥", "ne": "≠", "neq": "≠",
+    "pm": "±", "times": "×", "cdot": "·", "approx": "≈", "vert": "|", "infty": "∞",
+}
+SUB = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+SUP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def expression(value):
+    """Parse only supported TeX structures. Return safe Unicode or abstain."""
+    if not value or len(value) > 1024 or any(c in value for c in "⟦⟧∕"):
+        return ""
+    value = value.replace(r"\mathrm{,}", ",").replace(r"{,}", ",")
+    value = re.sub(r"\\(?:left|right)(?=[()|])|\\[,;! ]", "", value)
+    value = re.sub(r"\\([A-Za-z]+)", lambda m: SYMBOLS.get(m[1], m[0]), value)
+    value = "".join(value.split()).replace("-", "−")
+    # Only remove redundant groups around a single hatted variable.
+    value = re.sub(r"\{(\\(?:wide)?hat\{[a-zA-Z]\})\}", r"\1", value)
+    value = re.sub(r"\\(?:wide)?hat\{([a-zA-Z])\}", r"\1" + "\u0302", value)
+    for symbol, table in [("_", SUB), ("^", SUP)]:
+        value = re.sub(re.escape(symbol) + r"(?:\{([0-9]{1,3})\}|([0-9]))",
+                       lambda m: (m[1] or m[2]).translate(table), value)
+    atom = r"[a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹().,|=±×·+−≤≥<>≈≠/]"
+    def balanced(part):
+        depth = 0
+        for c in part:
+            depth += (c == "(") - (c == ")")
+            if depth < 0:
+                return False
+        return depth == 0 and part.count("|") % 2 == 0 and "||" not in part
+
+    def fraction(m):
+        if not balanced(m[1]) or not balanced(m[2]):
+            return "?"
+        return "⟦" + m[1] + "∕" + m[2] + "⟧"
+    value = re.sub(r"\\(?:d|t)?frac\{(" + atom + r"+)\}\{(" + atom + r"+)\}", fraction, value)
+    if not re.fullmatch("(?:" + atom + "|[⟦⟧∕])+", value) or not balanced(value):
+        return ""
+    if not re.search(r"[a-zA-Z0-9αβγδΔπθελσ∞]", value) or re.search(r"[=×·±+−<>≥≤≈≠/][.,]?$", value):
+        return ""
+    if re.search(r"[a-zA-Z]{4,}", value) or len(value) > 240:
+        return ""
+    return value
+
+
+def checked_reading(first, second, context):
+    a, b = expression(first), expression(second)
+    if not a or not b or re.search(r"[0-9][a-zA-Z]{2}", a):
+        return ""
+    if context.count("=") > a.count("=") or re.search(r"[+×·=]{2}", a):
+        return ""
+    def decimals(v):
+        return re.findall(r"[0-9]+[.,][0-9]+", v)
+
+    # Decimal comma and point are equivalent only if independently confirmed
+    # by the original numeric strings. Do not repair missing zeros.
+    if not decimals(a) and re.search("[0-9]", a):
+        if re.findall("[0-9]+", a) != re.findall("[0-9]+", context):
+            return ""
+    if decimals(a):
+        numbers = decimals(context)
+        normalize = lambda v: re.sub(r"(?<=[0-9])[.](?=[0-9])", ",", v)
+        if [normalize(n) for n in numbers] != [normalize(n) for n in decimals(a)]:
+            return ""
+        if normalize(a).rstrip(".,") != normalize(b).rstrip(".,"):
+            return ""
+        from_original = iter(numbers)
+        a = re.sub(r"[0-9]+[.,][0-9]+", lambda _: next(from_original), a)
+        if a[-1] in ".," and context.strip()[-1:] in (".", ","):
+            a = a[:-1] + context.strip()[-1]
+    elif a != b:
+        return ""
+    # When a numeric equality is present, also require exact arithmetic.
+    arithmetic = re.search(r"(?:^|=)([0-9.,+−·×]+)=([0-9]+(?:[.,][0-9]+)?)\.?$", a)
+    if arithmetic:
+        from decimal import Decimal, localcontext
+        with localcontext() as ctx:
+            ctx.prec = 512
+            left, right = (part.replace(",", ".") for part in arithmetic.groups())
+            try:
+                total = sum(product_decimal(term, Decimal)
+                            for term in left.replace("−", "+-").split("+") if term)
+                if total != Decimal(right):
+                    return ""
+            except ArithmeticError:
+                return ""
+    return a
+
+
+def product_decimal(term, decimal):
+    result = decimal(1)
+    for factor in re.split("[×·]", term):
+        result *= decimal(factor)
+    return result
+
+
 class Reader:
     def __init__(self):
         self.text = self.math = None
 
-    def formula(self, crop, hint):
+    def formula(self, crop, hint, discover=False):
         expected = canonical(hint)
-        if not expected:
+        if not discover and not expected:
             return ""
+        readings = []
         if self.math is None:
             from rapid_latex_ocr import LaTeXOCR
             files = [ROOT / f for f in ("image_resizer.onnx", "encoder.onnx", "decoder.onnx", "tokenizer.json")]
@@ -47,7 +148,7 @@ class Reader:
                 return ""
             self.math = LaTeXOCR(image_resizer_path=files[0], encoder_path=files[1],
                                   decoder_path=files[2], tokenizer_json=files[3])
-            self.math.encoder_decoder.max_seq_len = 40
+            self.math.encoder_decoder.max_seq_len = 160
         crop = ImageOps.autocontrast(crop.convert("L"))
         scale = min(3, 1536 / max(crop.size))
         crop = crop.resize(tuple(max(1, round(d * scale)) for d in crop.size), Image.Resampling.LANCZOS)
@@ -55,11 +156,19 @@ class Reader:
             data = io.BytesIO()
             crop.point(lambda v: 255 if v > threshold else 0).save(data, "PNG")
             pred, _ = self.math(data.getvalue())
-            if canonical(pred) != expected:
-                return ""
-        return "match"
+            if discover:
+                readings.append(pred)
+            else:
+                readings.append(canonical(pred))
+        if not discover:
+            if readings == [expected, expected]:
+                return "match"
+            if readings[0] and readings[0] == readings[1]:
+                return "conflict"
+            return ""
+        return checked_reading(*readings, hint)
 
-    def line(self, crop, context):
+    def line(self, crop, context, heading=False):
         if self.text is None:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 1
@@ -77,7 +186,15 @@ class Reader:
         ids = scores.argmax(axis=-1)
         kept = [(self.chars[j], float(scores[i, j])) for i, j in enumerate(ids)
                 if j and (not i or j != ids[i - 1])]
-        if not kept or min(p for c, p in kept if c.strip()) < 0.88:
+        if heading:
+            text = "".join(c for c, _ in kept).strip()
+            scores = [p for c, p in kept if c.strip()]
+            if (len(scores) >= 4 and min(scores) >= .70 and sum(scores)/len(scores) >= .94
+                    and sum(c.isalpha() for c in text) >= .65 * len(text)
+                    and re.fullmatch(r"[\w .,–—:?!()\-]{4,160}", text)):
+                return text
+            return ""
+        if not kept or min((p for c, p in kept if c.strip()), default=0) < .88:
             return ""
         return propose(context, "".join(c for c, _ in kept))
 
@@ -122,8 +239,10 @@ def main():
             meta, png = payload.split(b"\n", 1)
             with Image.open(io.BytesIO(png)) as image:
                 if image.width * image.height <= 1200000:
-                    run = reader.formula if mode == b"M" else reader.line
-                    reply = run(image, meta.decode("utf-8"))
+                    if mode in (b"M", b"F"):
+                        reply = reader.formula(image, meta.decode("utf-8"), mode == b"F")
+                    elif mode in (b"T", b"H"):
+                        reply = reader.line(image, meta.decode("utf-8"), mode == b"H")
         except Exception:
             # No snippets, filenames or model output in service logs.
             reply = ""

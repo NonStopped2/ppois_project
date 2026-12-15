@@ -1,4 +1,5 @@
 #include "ocr/PageAnalysis.h"
+#include "ocr/SlideRegions.h"
 #include "ocr/TesseractOcrEngine.h"
 #include "pdf/TextPdfBackend.h"
 #include "storage/FileStorage.h"
@@ -175,6 +176,32 @@ TEST(PageAnalysis, Bullets) {
 TEST(PageAnalysis, NumberedCircles) {
     checkMarkers(true);
 }
+TEST(PageAnalysis, KeepsArithmeticAsOneReviewWhenModelUnavailable) {
+    auto result = analyze({{{word("Total", 40, 165), word("a", 120, 165), word("=", 190, 165),
+                             word("1,23", 270, 165), word("+", 350, 165), word("4,50", 430, 165)}}});
+    EXPECT_EQ(result.text, "Total [?]\n");
+    ASSERT_EQ(result.words.size(), 2u);
+    EXPECT_EQ(result.words.back().kind, WordKind::Review);
+    EXPECT_GT(cv::imdecode(result.words.back().crop, cv::IMREAD_GRAYSCALE).cols, 350);
+}
+
+TEST(PageAnalysis, FractionWithNoOcrWordsIsPreservedWhole) {
+    cv::Mat page(700, 1400, CV_8UC3, white);
+    for (int y : {310, 358})
+        cv::putText(page, "x + y", {500, y}, cv::FONT_HERSHEY_SIMPLEX, 1.3, black, 2, cv::LINE_AA);
+    cv::line(page, {490, 320}, {645, 320}, black, 2);
+    OcrResult result{"", {}, page.cols, page.rows};
+    cv::Mat gray;
+    cv::cvtColor(page, gray, cv::COLOR_BGR2GRAY);
+    readExpressions(result, gray, nullptr);
+    ASSERT_EQ(result.blocks.size(), 1u);
+    EXPECT_EQ(result.blocks.front().kind, BlockKind::DisplayMath);
+    const auto& w = result.blocks.front().words.front();
+    EXPECT_EQ(w.kind, WordKind::Review);
+    EXPECT_LT(w.bounds.y, 290);
+    EXPECT_GE(w.bounds.y + w.bounds.height, 358);
+}
+
 TEST(PageAnalysis, EngineReuseAfterInvalidImage) {
     FileStorage storage;
     auto path = storage.newPath(".png");

@@ -29,7 +29,7 @@ LocalModels::~LocalModels() {
     stop();
 }
 void LocalModels::startPage() {
-    deadline_ = Clock::now() + 6s;
+    deadline_ = Clock::now() + 25s;
     math_ = lines_ = 0;
 }
 bool LocalModels::enabled() const {
@@ -112,7 +112,7 @@ bool LocalModels::transfer(void* bytes, size_t left, bool writing) {
 }
 std::string LocalModels::read(char mode, const cv::Mat& crop, const std::string& context) {
     if (!enabled() || crop.empty() || crop.total() > 1200000 || context.size() > 4096 ||
-        context.find_first_of("\r\n") != std::string::npos || (mode == 'M' ? ++math_ > 4 : ++lines_ > 4))
+        context.find_first_of("\r\n") != std::string::npos || ((mode == 'T' || mode == 'H') && ++lines_ > 12))
         return {};
     std::vector<unsigned char> png;
     if (!cv::imencode(".png", crop, png) || png.size() + context.size() + 1 > 2097152)
@@ -121,10 +121,13 @@ std::string LocalModels::read(char mode, const cv::Mat& crop, const std::string&
     uint32_t len = htonl(static_cast<uint32_t>(meta.size() + png.size()));
     if ((channel_ >= 0 || openWorker()) && transfer(&mode, 1, true) && transfer(&len, 4, true) &&
         transfer(meta.data(), meta.size(), true) && transfer(png.data(), png.size(), true) &&
-        transfer(&len, 4, false) && ntohl(len) <= 256) {
+        transfer(&len, 4, false) && ntohl(len) <= 1024) {
         std::string result(ntohl(len), ' ');
-        if (transfer(result.data(), result.size(), false))
+        if (transfer(result.data(), result.size(), false)) {
+            if (mode == 'M' || mode == 'F')
+                ++math_;
             return result;
+        }
     }
     stop();
     retryAfter_ = Clock::now() + 30s;

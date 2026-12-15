@@ -1,0 +1,410 @@
+#include "ocr/SlideRegions.h"
+#include "ocr/LocalModels.h"
+#include "ocr/PageAnalysis.h"
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cctype>
+
+namespace lecture2pdf {
+namespace {
+cv::Rect box(const OcrWord& w) {
+    auto b = w.bounds;
+    return {b.x, b.y, b.width, b.height};
+}
+OcrBounds bounds(cv::Rect r) {
+    return {r.x, r.y, r.width, r.height};
+}
+cv::Rect expand(cv::Rect r, int dx, int dy, cv::Size size) {
+    return cv::Rect(r.x - dx, r.y - dy, r.width + 2 * dx, r.height + 2 * dy) & cv::Rect({}, size);
+}
+void prune(OcrResult& out) {
+    auto& lines = out.blocks;
+    lines.erase(std::remove_if(lines.begin(), lines.end(), [](auto& l) { return l.words.empty(); }),
+                lines.end());
+}
+bool inside(cv::Rect r, cv::Rect b) {
+    return (r & b).area() > .53 * b.area();
+}
+
+std::vector<cv::Rect> fractions(const cv::Mat& gray) {
+    // Look for a long horizontal stroke with compact ink directly on BOTH sides.
+    // OCR often reports three unrelated lines, or misses the denominator entirely.
+    const int unit = std::max(10, gray.cols / 60);
+    cv::Mat mean, ink;
+    cv::blur(gray, mean, {unit | 1, unit | 1});
+    ink = mean - gray > 36;
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(ink, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    std::vector<cv::Rect> bars, parts, rows;
+    for (auto& c : contours) {
+        const auto r = cv::boundingRect(c);
+        if (r.width > 2 * unit && r.width > 10 * r.height && r.width < gray.cols * .65 && r.y > unit * 2 &&
+            r.br().y < gray.rows - 2 * unit && cv::mean(mean(r))[0] > 125)
+            bars.push_back(r);
+        if (r.height >= unit / 10 && r.height < 3.6 * unit && r.width < 3.6 * unit)
+            parts.push_back(r);
+    }
+    // A descender touching the bar fuses both components. Recover the
+    // horizontal core without losing the tilted bars detected above.
+    cv::Mat horizontal;
+    cv::morphologyEx(ink, horizontal, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, {unit * 2 + 1, 1}));
+    cv::findContours(horizontal, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    for (auto& c : contours) {
+        auto r = cv::boundingRect(c);
+        if (r.width < gray.cols * .65 && r.width > 12 * r.height && r.y > unit * 2 &&
+            r.br().y < gray.rows - 2 * unit && cv::mean(mean(r))[0] > 125 &&
+            std::none_of(bars.begin(), bars.end(), [&](auto b) { return !(b & r).empty(); }))
+            bars.push_back(r);
+        if (bars.size() > 120)
+            return {};
+    }
+    if (bars.size() > 120 || parts.size() > 12000)
+        return {};
+    for (auto bar : bars) {
+        const int cy = bar.y + bar.height / 2;
+        cv::Rect above, below;
+        int n = 0, m = 0;
+        for (auto b : parts) {
+            int d = b.y + b.height / 2 - cy;
+            if (b.x < bar.x - unit / 3 || b.br().x > bar.br().x + unit / 3 || b.height < unit * .32 ||
+                std::abs(d) > 1.36 * unit || std::abs(d) < .18 * unit)
+                continue;
+            if (d < 0) {
+                above |= b;
+                ++n;
+            } else {
+                below |= b;
+                ++m;
+            }
+        }
+        if (n < 2 || m < 2 || std::min(above.width, below.width) < unit || above.br().y < cy - .55 * unit ||
+            below.y > cy + .66 * unit)
+            continue;
+        cv::Rect region = bar | above | below;
+        auto found = std::find_if(rows.begin(), rows.end(), [&](auto r) {
+            return std::abs(r.y + r.height / 2 - cy) < .65 * unit &&
+                   (expand(r, 4 * unit, 0, gray.size()) & bar).area();
+        });
+        if (found != rows.end())
+            *found |= region;
+        else
+            rows.push_back(region);
+    }
+    for (auto& r : rows) {
+        int cy = r.y + r.height / 2;
+        // Include adjacent terms on the same baseline, without crossing a column gutter.
+        for (int pass = 0; pass < 8; pass++) {
+            auto old = r;
+            auto search = expand(r, unit * 3, 0, gray.size());
+            for (auto b : parts) {
+                if ((b & search).empty() || std::abs(b.y + b.height / 2 - cy) > unit * 1.35 ||
+                    b.y < cy - 2 * unit || b.br().y > cy + 2 * unit)
+                    continue;
+                r |= b;
+            }
+            if (r == old)
+                break;
+        }
+    }
+    return rows;
+}
+
+bool prose(const std::string& s) {
+    if (s.size() <= 64 && s.find_first_of("=^") != std::string::npos &&
+        s.find_first_of("\xd0\xd1") == std::string::npos)
+        return false;
+    int letters = 0;
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == 0xd0 || c == 0xd1)
+            ++letters;
+        else if (c < 128)
+            letters = 0;
+        if (letters >= 3)
+            return true;
+    }
+    return s == "и" || s == "в" || s == "с" || s == "на" || s == "то" || s == "из" || s == "по" ||
+           s == "до" || s == "от" || s == "не" || s == "что" || s == "and" || s == "is" || s == "of";
+}
+bool strong(const std::string& s) {
+    for (auto term : {"=", "≤", "≥", "±", "≠", "≈", "√", "×", "Δ", "δ", "∑",
+                      "∫", "∞", "→", "∂", "^", "_", "∏", "π", "·", "−"})
+        if (s.find(term) != std::string::npos)
+            return true;
+    return false;
+}
+bool mathematical(const std::vector<OcrWord>& words, size_t i, size_t end) {
+    int ops = 0;
+    bool symbol = false, number = false;
+    for (size_t j = i; j < end; ++j) {
+        auto& t = words[j].text;
+        if (t.size() == 3 && t.find_first_of("+-*/<>") == 1 && t != "C++" &&
+            std::isalnum(static_cast<unsigned char>(t[0])) && std::isalnum(static_cast<unsigned char>(t[2])))
+            return true;
+        if (strong(t) && t.find_first_not_of("_—−-") != std::string::npos)
+            return true;
+        symbol |= (t.find('@') != std::string::npos && (t.size() > 1 || (j > 0 && words[j].confidence < 85)));
+        number |= t.find_first_of("0123456789") != std::string::npos;
+        ops += t.find_first_of("+-<>|*/") != std::string::npos && t != "C++";
+    }
+    return symbol || (ops && (end - i >= 3 || (number && words[i].text.size() > 2))) ||
+           (end - i >= 3 && number && words[i + 1].text == "—" && words[i].text.size() <= 3);
+}
+
+OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::Rect r,
+                  const std::string& context, bool fraction) {
+    auto rect = expand(r, std::max(4, gray.cols / 160),
+                       fraction ? std::max(4, gray.cols / 150) : std::max(3, gray.cols / 240), gray.size());
+    cv::Mat image = gray(rect);
+    if (image.total() > 1100000) {
+        double scale = std::sqrt(1100000. / image.total());
+        cv::resize(image, image, {}, scale, scale, cv::INTER_AREA);
+    }
+    auto value = models ? models->read('F', image, context) : std::string();
+
+    bool accepted = !value.empty() && (!fraction || value.find("⟦") != std::string::npos);
+    if (accepted && context.find('=') != std::string::npos && value.find('=') == std::string::npos)
+        accepted = false;
+    out.decisions.push_back(accepted ? "expression: dual model reading" : "expression: original retained");
+    if (accepted)
+        return {value, bounds(r), 95, WordKind::Formula, {}, {}, {}, "RapidLaTeXOCR agreement"};
+    OcrWord word{"[?]", bounds(r), 0,  WordKind::Review,
+                 {},    {},        {}, fraction ? "fraction review" : "expression review"};
+    // Remove projector grey only in the review copy. Preserve the untouched
+    // input for recognition and keep very low-contrast fragments as-is.
+    double lo, hi;
+    cv::minMaxLoc(image, &lo, &hi);
+    cv::Mat paper;
+    if (hi - lo > 45 && cv::mean(image)[0] > 135) {
+        const auto white = cv::mean(image)[0] + 3;
+        image.convertTo(paper, CV_8U, 240. / (white - lo), 15. - 240. * lo / (white - lo));
+    } else
+        paper = image;
+    cv::imencode(".png", paper, word.crop);
+    return word;
+}
+} // namespace
+
+void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
+    for (auto r : fractions(gray)) {
+        for (auto& line : out.blocks)
+            for (auto& w : line.words) {
+                auto b = box(w);
+                if (!line.light && std::abs((b.y + .5 * b.height) - (r.y + .5 * r.height)) < .42 * r.height &&
+                    b.height < 1.2 * r.height && !prose(w.text) &&
+                    !(expand(r, r.height, 0, gray.size()) & b).empty())
+                    r |= b;
+            }
+        std::string context;
+        bool conflict = false;
+        for (auto& l : out.blocks)
+            for (auto& w : l.words)
+                if (inside(r, box(w))) {
+                    conflict |= l.light || w.kind != WordKind::Text ||
+                                (prose(w.text) && w.confidence > 85 && w.text.size() > 6);
+                    context += w.text + " ";
+                }
+        if (conflict)
+            continue;
+        for (auto& l : out.blocks) {
+            auto& ws = l.words;
+            ws.erase(std::remove_if(ws.begin(), ws.end(), [&](auto& w) { return inside(r, box(w)); }),
+                     ws.end());
+        }
+        out.blocks.push_back({{recognize(out, gray, models, r, context, true)}, BlockKind::DisplayMath});
+    }
+    prune(out);
+    for (auto& l : out.blocks) {
+        if (l.light || l.kind == BlockKind::Heading)
+            continue;
+        auto& words = l.words;
+        auto eligible = [](auto& w) {
+            return w.kind == WordKind::Text &&
+                   (!prose(w.text) || (w.confidence < 65 && w.text.size() < 7 &&
+                                       w.text.find_first_of("()@|®") != std::string::npos));
+        };
+        for (size_t i = 0; i < words.size();) {
+            if (!eligible(words[i])) {
+                ++i;
+                continue;
+            }
+            size_t end = i + 1;
+            while (end < words.size() && eligible(words[end]))
+                ++end;
+            if ((!models && end - i == 1 && words[i].text.find(' ') != std::string::npos) ||
+                !mathematical(words, i, end)) {
+                i = end;
+                continue;
+            }
+            cv::Rect r;
+            std::string context;
+            for (size_t j = i; j < end; j++) {
+                r |= box(words[j]);
+                context += words[j].text + " ";
+            }
+            if (r.width < 8 || r.height < 6 || r.width < r.height * .3) {
+                i = end;
+                continue;
+            }
+            auto math = recognize(out, gray, models, r, context, false);
+            words.erase(words.begin() + i, words.begin() + end);
+            words.insert(words.begin() + i, std::move(math));
+            if (words.size() == 1)
+                l.kind = BlockKind::DisplayMath;
+            ++i;
+        }
+    }
+    // Recheck small isolated tokens only on pages that have established an
+    // indexed variable. A spelling correction must never invent a new index.
+    std::vector<std::string> indexed;
+    for (auto& l : out.blocks)
+        for (auto& w : l.words) {
+            if (w.kind != WordKind::Formula || w.text.size() < 4 || w.text[0] < 'a' || w.text[0] > 'z')
+                continue;
+            if (w.text.substr(1, 3) >= "₀" && w.text.substr(1, 3) <= "₉")
+                indexed.push_back(w.text.substr(0, 4));
+        }
+    if (models && !indexed.empty()) {
+        for (auto& l : out.blocks)
+            for (auto& w : l.words) {
+                if (w.kind != WordKind::Text || w.confidence >= 90 || w.text.size() > 3 || w.text.empty() ||
+                    w.bounds.width < 1.1 * w.bounds.height || w.bounds.width > 2 * w.bounds.height || l.light)
+                    continue;
+                auto rect = expand(box(w), 5, 6, gray.size());
+                auto text = models->read('F', gray(rect), w.text);
+                if (std::find(indexed.begin(), indexed.end(), text) != indexed.end()) {
+                    w.text = text;
+                    w.kind = WordKind::Formula;
+                    w.reason = "repeated neural index";
+                } else if (w.text.front() == '$' || w.text.back() == ':' ||
+                           (w.text.size() == 2 && static_cast<unsigned char>(w.text[0]) >= 192)) {
+                    w.kind = WordKind::Review;
+                    w.text = "[?]";
+                    w.reason = "possible index";
+                    cv::imencode(".png", gray(rect), w.crop);
+                }
+            }
+    }
+}
+
+// Read each line of a saturated panel separately. A title need not have
+// survived the first OCR pass. Never replace a panel with a partial reading.
+void recoverPanels(OcrResult& out, const cv::Mat& color, const cv::Mat& gray, LocalModels& models) {
+    cv::Mat hsv, mask;
+    cv::cvtColor(color, hsv, cv::COLOR_BGR2HSV);
+    cv::inRange(hsv, cv::Scalar(32, 78, 60), cv::Scalar(140, 255, 255), mask);
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    for (auto& c : contours) {
+        if (!models.enabled() || cv::contourArea(c) < gray.total() * .006)
+            continue;
+        auto band = cv::minAreaRect(c);
+        if (band.size.width < band.size.height) {
+            std::swap(band.size.width, band.size.height);
+            band.angle -= 90;
+        }
+        int w = cvRound(band.size.width), h = cvRound(band.size.height);
+        if (w < .32 * gray.cols || h < 23 || w < 7 * h || std::abs(band.angle) > 7 ||
+            cv::contourArea(c) < .76 * w * h)
+            continue;
+        auto area = band.boundingRect() & cv::Rect({}, gray.size());
+        auto rot = cv::getRotationMatrix2D(band.center, band.angle, 1);
+        rot.at<double>(0, 2) += w * .5 - band.center.x;
+        rot.at<double>(1, 2) += h * .5 - band.center.y;
+        cv::Mat flat, bright;
+        cv::warpAffine(gray, flat, rot, {w, h}, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        cv::threshold(flat, bright, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+        // Ignore highlights where a rounded panel meets the projection background.
+        const int edge = std::max(h / 9, w / 105);
+        bright.colRange(0, edge).setTo(0);
+        bright.colRange(w - edge, w).setTo(0);
+        bright.rowRange(0, std::max(3, h / 13)).setTo(0);
+        bright.rowRange(h - std::max(3, h / 13), h).setTo(0);
+        std::vector<std::vector<cv::Point>> noise;
+        cv::findContours(bright, noise, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        for (auto& part : noise) {
+            auto r = cv::boundingRect(part);
+            if (r.height < h * .055 || (r.br().x >= w - edge && r.width < w * .012))
+                cv::drawContours(bright, std::vector<std::vector<cv::Point>>{part}, 0, cv::Scalar(0),
+                                 cv::FILLED);
+        }
+        std::vector<cv::Rect> lines;
+        for (int y = 0; y < h; y++) {
+            if (cv::countNonZero(bright.row(y)) < std::max(5, w / 160))
+                continue;
+            if (lines.empty() || y - lines.back().br().y > h * .04)
+                lines.emplace_back(0, y, w, 1);
+            else
+                lines.back().height = y - lines.back().y + 1;
+        }
+        std::string title;
+        for (auto line : lines) {
+            if (line.height < h * .19)
+                continue;
+            auto ink = cv::boundingRect(bright(line));
+            if (ink.width < h || ink.x + ink.width > w - edge - 1) {
+                title.clear();
+                break;
+            }
+            ink.y += line.y;
+            auto roi = expand(ink, line.height / 4, line.height / 6, flat.size());
+            cv::Mat crop;
+            cv::bitwise_not(flat(roi), crop);
+            auto text = models.read('H', crop, "");
+            if (text.empty()) {
+                title.clear();
+                break;
+            }
+            if (!title.empty())
+                title += " ";
+            title += text;
+        }
+        if (title.empty())
+            continue;
+        bool keep = false;
+        for (auto& l : out.blocks) {
+            int bytes = 0;
+            for (auto& v : l.words)
+                if (inside(area, box(v))) {
+                    bytes += v.text.size();
+                    if (v.kind != WordKind::Text || strong(v.text))
+                        keep = true;
+                }
+            if (bytes > int(title.size() * 1.14) + 4)
+                keep = true;
+            if (bytes && std::any_of(l.words.begin(), l.words.end(), [&](const auto& v) {
+                    return v.confidence > 75 && v.text.size() > 4 && !inside(area, box(v)) &&
+                           std::abs(box(v).y + .5 * box(v).height - band.center.y) < .45 * h;
+                }))
+                keep = true;
+        }
+        if (keep)
+            continue;
+        // Test actual rotated panel coordinates. The bounding rectangle can
+        // overlap the text immediately below a tilted panel.
+        for (auto& l : out.blocks) {
+            auto& ws = l.words;
+            ws.erase(std::remove_if(ws.begin(), ws.end(),
+                                    [&](auto& v) {
+                                        if (v.kind != WordKind::Text)
+                                            return false;
+                                        auto b = box(v);
+                                        double x = b.x + .5 * b.width, y = b.y + .5 * b.height;
+                                        double ly = rot.at<double>(1, 0) * x + rot.at<double>(1, 1) * y +
+                                                    rot.at<double>(1, 2);
+                                        return ly >= -h * .08 && ly < h * 1.11 && x >= area.x - h * .55 &&
+                                               x < area.br().x + h * .75;
+                                    }),
+                     ws.end());
+        }
+        out.blocks.push_back({{{title, bounds(area), 95, WordKind::Text, {}, {}, {}, "PP-OCRv5 panel"}},
+                              BlockKind::Heading,
+                              0,
+                              true});
+        out.decisions.push_back("PP-OCRv5 panel");
+    }
+    prune(out);
+}
+} // namespace lecture2pdf

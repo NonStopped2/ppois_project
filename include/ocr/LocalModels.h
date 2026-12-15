@@ -17,6 +17,9 @@ class LocalModels {
     void startPage();
     std::string read(char mode, const cv::Mat& crop, const std::string& context);
     bool enabled() const;
+    int mathReplies() const {
+        return math_;
+    }
 
   private:
     using Clock = std::chrono::steady_clock;

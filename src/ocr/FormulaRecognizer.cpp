@@ -95,13 +95,23 @@ std::vector<Glyph> components(const cv::Mat& gray, const cv::Mat& mean, int delt
     return result;
 }
 
+// A second parallel stroke distinguishes an equals sign from a definition dash.
+bool pairedStroke(const cv::Rect& d, const std::vector<Glyph>& glyphs) {
+    return std::any_of(glyphs.begin(), glyphs.end(), [&](const Glyph& g) {
+        const auto b = g.box;
+        const int distance = std::abs(d.y - b.y);
+        return distance > 0 && distance < .52 * d.width && b.height < .30 * d.width &&
+               std::abs(b.x - d.x) < .2 * d.width && std::abs(b.width - d.width) < .25 * d.width;
+    });
+}
+
 // Italic variables can be split into several disconnected strokes.
 // Match their union only where a horizontal definition dash follows.
 void splitLetters(const cv::Mat& gray, const cv::Mat& mean, const std::vector<Glyph>& glyphs,
                   std::vector<Formula>& definitions) {
     for (auto& dash : glyphs) {
         const auto d = dash.box;
-        if (d.width < 10 || d.width < 4 * d.height || d.width > gray.cols / 12)
+        if (d.width < 10 || d.width < 4 * d.height || d.width > gray.cols / 12 || pairedStroke(d, glyphs))
             continue;
         cv::Rect box;
         int parts = 0;
@@ -156,7 +166,7 @@ std::vector<Formula> parse(const std::vector<Glyph>& glyphs, std::vector<Formula
                 double h = anchor.box.height;
                 if (d.box.x < anchor.right() + .18 * h || d.box.x > anchor.right() + 1.6 * h ||
                     std::abs(d.cy() - anchor.cy()) > .35 * h || d.box.width < .65 * h ||
-                    d.box.width > 1.6 * h || d.box.height > .25 * h)
+                    d.box.width > 1.6 * h || d.box.height > .25 * h || pairedStroke(d.box, glyphs))
                     continue;
                 definitions->push_back(
                     {anchor.box | d.box, anchor.symbol + " —", {}, false, "letter and dash"});

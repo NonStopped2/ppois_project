@@ -197,6 +197,8 @@ class PageWriter {
                     const auto start = text.size();
                     text += "\uFFFC";
                     style(shape, start);
+                    if (w.cropIncludesSuffix)
+                        continue;
                 } else
                     text += "[Формула на слайде " + std::to_string(slide) + " требует сверки]";
             } else {

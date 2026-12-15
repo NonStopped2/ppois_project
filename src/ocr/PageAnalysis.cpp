@@ -511,6 +511,14 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             for (size_t k = start; k <= end; ++k)
                 area |= box(words[k]);
             OcrWord mark{"[?]", bounds(area), 0, WordKind::Review, {}, {}, {}, "ambiguous math in OCR"};
+            // The OCR-only box includes punctuation. Keep it in linear text
+            // and let the crop paint it exactly once in notes.
+            const auto& last = words[end].text;
+            const auto pos = last.find_last_not_of(").,;:!?");
+            if (pos != std::string::npos && pos + 1 < last.size()) {
+                mark.suffix = last.substr(pos + 1);
+                mark.cropIncludesSuffix = true;
+            }
             cv::imencode(".png", page.pixels(pad(area, 3, page.pixels.size())), mark.crop);
             words.erase(words.begin() + start, words.begin() + end + 1);
             words.insert(words.begin() + start, std::move(mark));

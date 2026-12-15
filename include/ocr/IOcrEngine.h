@@ -26,6 +26,7 @@ struct OcrWord {
     std::string suffix;
     std::vector<unsigned char> crop; // Owned PNG only for a review span.
     std::string reason;
+    bool cropIncludesSuffix = false;
 };
 
 struct OcrBlock {

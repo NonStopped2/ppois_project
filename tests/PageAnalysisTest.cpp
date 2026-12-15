@@ -120,6 +120,15 @@ TEST(PageAnalysis, ChecksUnverifiedComparisonsRegardlessOfConfidence) {
         EXPECT_FALSE(cv::imdecode(r.words[i].crop, cv::IMREAD_COLOR).empty());
     }
 }
+TEST(PageAnalysis, KeepsPunctuationOutsideLinearReviewMarker) {
+    auto r = analyze({{{word("value", 20, 120), word("is", 90, 120),
+                        word("(example", 165, 120), word("12”).", 320, 120)}}});
+    EXPECT_EQ(r.text, "value is (example [?]).\n");
+    ASSERT_EQ(r.words.size(), 4u);
+    EXPECT_TRUE(r.words.back().cropIncludesSuffix);
+    EXPECT_EQ(r.words.back().suffix, ").");
+}
+
 TEST(PageAnalysis, PreservesUnresolvedSymbolsAndSimpleArithmetic) {
     std::vector<OcrBlock> lines;
     int y = 50;

@@ -7,6 +7,7 @@ class TessBaseAPI;
 }
 
 namespace lecture2pdf {
-void analyzePage(OcrResult&, const ProcessedImage&, tesseract::TessBaseAPI&);
+class LocalModels;
+void analyzePage(OcrResult&, const ProcessedImage&, tesseract::TessBaseAPI&, LocalModels* models = nullptr);
 std::string blockText(const OcrBlock& block);
 } // namespace lecture2pdf

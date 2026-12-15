@@ -1,5 +1,7 @@
 #include "ocr/PageAnalysis.h"
 #include "ocr/FormulaRecognizer.h"
+#include "ocr/LocalModels.h"
+#include <sstream>
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -231,6 +233,83 @@ void retryMixedScript(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAP
     }
 }
 
+// Verify an uncertain reading, but never let untrusted markup enter the layout.
+void checkFormula(Formula& f, const cv::Mat& source, LocalModels& models, OcrResult& out) {
+    if (!f.review || f.candidateBase.empty())
+        return;
+    std::string hint = f.candidateBase;
+    if (!f.candidateExponent.empty())
+        hint += "^{" + f.candidateExponent + "}";
+    auto roi = pad(f.box, 5, source.size());
+    if (models.read('M', source(roi), hint) == "match") {
+        f.review = false;
+        f.base = f.candidateBase;
+        f.exponent = f.candidateExponent;
+        f.reason = "geometry and two RapidLaTeXOCR passes agree";
+        out.decisions.push_back(f.reason);
+    } else
+        out.decisions.push_back("math candidate not confirmed");
+}
+
+void checkText(OcrResult& out, const cv::Mat& gray, LocalModels& models) {
+    for (auto& line : out.blocks) {
+        if (!models.enabled())
+            break;
+        auto& words = line.words;
+        if (words.size() < 3 || line.kind == BlockKind::Item ||
+            !std::all_of(words.begin(), words.end(), [](auto& w) { return w.kind == WordKind::Text; }))
+            continue;
+        if (!line.light &&
+            std::none_of(words.begin(), words.end(), [](auto& w) { return w.confidence < 75; }))
+            continue;
+        auto rect = pad(extent(line), 6, gray.size());
+        cv::Mat crop = gray(rect);
+        if (line.light) {
+            crop = cv::Mat();
+            cv::bitwise_not(gray(rect), crop);
+        }
+        auto reply = models.read('T', crop, blockText(line));
+        if (reply == "same") {
+            out.decisions.push_back("PP-OCRv5 line agrees");
+            continue;
+        }
+        size_t i;
+        std::string replacement;
+        std::istringstream input(reply);
+        if (input >> i >> replacement && i < words.size() && words[i].confidence < 75 &&
+            replacement.size() <= 96 && replacement.find_first_of("0123456789") == std::string::npos) {
+            words[i].text = replacement;
+            words[i].reason = "PP-OCRv5 single word verified by context";
+            out.decisions.push_back(words[i].reason);
+        }
+    }
+}
+
+// If ordinary OCR already sees an encoded index, require the independent
+// formula reader to confirm the same base, digit and vertical direction.
+bool confirmIndex(OcrWord& word, const cv::Mat& gray, LocalModels& models) {
+    const auto& token = word.text;
+    if (token.size() < 3 || token.find_first_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != 0)
+        return false;
+    static const std::string upper[] = {"⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"};
+    static const std::string lower[] = {"₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"};
+    for (int digit = 0; digit < 10; ++digit) {
+        const bool sub = token.substr(1) == lower[digit];
+        if (!sub && token.substr(1) != upper[digit])
+            continue;
+        auto hint = token.substr(0, 1) + (sub ? "_{" : "^{") + std::to_string(digit) + "}";
+        if (models.read('M', gray(pad(box(word), 5, gray.size())), hint) != "match")
+            return false;
+        word.text.resize(1);
+        word.kind = WordKind::Formula;
+        word.subscript = sub;
+        word.exponent = std::to_string(digit);
+        word.reason = "OCR index confirmed by RapidLaTeXOCR";
+        return true;
+    }
+    return false;
+}
+
 void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, bool definition = false) {
     const auto& full = page.fullSize;
     const double sx = double(page.pixels.cols) / full.cols, sy = double(page.pixels.rows) / full.rows;
@@ -310,6 +389,16 @@ void clean(OcrResult& out) {
             continue;
         }
         bool edge = r.y < out.imageHeight * .07 || r.br().y > out.imageHeight * .91;
+        // A sloping edge can yield one extremely wide glyph and a detached dash.
+        if (edge && words.size() == 2 && r.y < .02 * out.imageHeight && words[0].kind == WordKind::Text &&
+            words[1].kind == WordKind::Text && words[0].bounds.x < .01 * out.imageWidth &&
+            words[0].bounds.width > 16 * words[0].bounds.height &&
+            words[0].bounds.width > .35 * out.imageWidth && words[0].confidence < 50 &&
+            words[1].bounds.height < .3 * r.height && words[1].text == "—") {
+            out.decisions.push_back("slanted frame at page edge");
+            words.clear();
+            continue;
+        }
         if (edge && confidence(line) < 40 &&
             (words.size() >= 3 || (r.width > out.imageWidth * .92 && r.width > 18 * r.height)) &&
             (r.width > out.imageWidth * .4 || r.height < out.imageHeight * .02) &&
@@ -450,13 +539,14 @@ std::string blockText(const OcrBlock& block) {
             text += " ";
         text += w.text;
         if (!w.exponent.empty())
-            text += "^{" + w.exponent + "}";
+            text += (w.subscript ? "_{" : "^{") + w.exponent + "}";
         text += w.suffix;
     }
     return text;
 }
 
-void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBaseAPI& api) {
+void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBaseAPI& api,
+                 LocalModels* models) {
     prune(out.blocks);
     cv::Mat full, gray;
     cv::cvtColor(page.fullSize, full, cv::COLOR_BGR2GRAY);
@@ -469,8 +559,13 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
         out.decisions.push_back("no math templates");
     recoverLines(out, gray, api);
     const ProcessedImage source{page.pixels, page.perspectiveCorrected, large ? page.pixels : page.fullSize};
-    for (auto& f : math.formulas)
+    if (models)
+        models->startPage();
+    for (auto& f : math.formulas) {
+        if (models && models->enabled())
+            checkFormula(f, source.fullSize, *models, out);
         insertMath(out, source, f);
+    }
     for (auto& f : math.definitions)
         insertMath(out, source, f, true);
     // Fallback for math-like regions the template parser could not resolve.
@@ -499,6 +594,8 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             const bool special = index || t.find("√") != std::string::npos ||
                                  t.find("≠") != std::string::npos || t.find("±") != std::string::npos ||
                                  t.find("≤") != std::string::npos || t.find("≥") != std::string::npos;
+            if (index && models && models->enabled() && confirmIndex(words[i], gray, *models))
+                continue;
             if (!chain && !raised && !special)
                 continue;
             size_t start = i, end = chain ? i + 4 : i;
@@ -528,6 +625,8 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     clean(out);
     markers(out, gray, api);
     retryMixedScript(out, gray, api);
+    if (models)
+        checkText(out, gray, *models);
     orderBlocks(out.blocks, out.imageWidth);
     out.text.clear();
     for (auto& l : out.blocks) {

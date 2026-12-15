@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ocr/IOcrEngine.h"
+#include "ocr/LocalModels.h"
 #include "processing/ImageProcessor.h"
 
 #include <tesseract/baseapi.h>
@@ -22,6 +23,7 @@ private:
     void recognizeFull(const ProcessedImage& page);
     tesseract::TessBaseAPI engine_;
     ImageProcessor processor_;
+    LocalModels models_;
 };
 
 } // namespace lecture2pdf

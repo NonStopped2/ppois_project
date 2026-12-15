@@ -10,6 +10,7 @@ struct Formula {
     std::string exponent;
     bool review = false;
     std::string reason;
+    std::string candidateBase, candidateExponent;
 };
 struct MathPage {
     std::vector<Formula> formulas;

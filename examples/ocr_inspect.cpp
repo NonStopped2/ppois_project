@@ -39,7 +39,8 @@ int main(int argc, char** argv) try {
                 << (word.kind == WordKind::Formula  ? "math"
                     : word.kind == WordKind::Review ? "review"
                                                     : "text")
-                << "superscript" << word.exponent << "suffix" << word.suffix << "reason" << word.reason
+                << "superscript" << (word.subscript ? "" : word.exponent) << "subscript"
+                << (word.subscript ? word.exponent : "") << "suffix" << word.suffix << "reason" << word.reason
                 << "}";
             cv::rectangle(page.pixels, box, {0, 170, 0}, 2);
         }

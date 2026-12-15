@@ -88,7 +88,7 @@ OcrResult TesseractOcrEngine::recognize(const std::filesystem::path& path) {
         }
     }
     // Iterators are gone before any local SetImage. The original PDF uses recognizePage only.
-    analyzePage(result, page, engine_);
+    analyzePage(result, page, engine_, &models_);
     return result;
 }
 

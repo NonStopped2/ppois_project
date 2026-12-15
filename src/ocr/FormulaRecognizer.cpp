@@ -170,7 +170,11 @@ std::vector<Formula> parse(const std::vector<Glyph>& glyphs, std::vector<Formula
         auto start = std::lower_bound(glyphs.begin(), glyphs.end(), anchor.box.x - 5 * H,
                                       [](auto& g, double x) { return g.box.x < x; });
         for (auto it = start; it != glyphs.end() && it->box.x < anchor.box.x + 18 * H; ++it) {
-            if (std::abs(it->cy() - anchor.cy()) < .45 * H && it->box.height >= .28 * H &&
+            // Ascenders of small italic superscripts can extend beyond the normal row.
+            const bool raised = it->box.x > anchor.box.x && it->box.height < .74 * H &&
+                                it->bottom() > anchor.box.y && it->cy() < anchor.cy() &&
+                                anchor.cy() - it->cy() < .68 * H;
+            if ((raised || std::abs(it->cy() - anchor.cy()) < .45 * H) && it->box.height >= .28 * H &&
                 it->box.height < 1.72 * H)
                 row.push_back(&*it);
         }
@@ -266,6 +270,7 @@ MathPage findMath(const cv::Mat& gray) {
     struct Vote {
         Formula f;
         int passes;
+        int matching = 1;
     };
     std::vector<Vote> votes;
     for (int delta : {20, 23, 26}) {
@@ -282,7 +287,10 @@ MathPage findMath(const cv::Mat& gray) {
                 votes.push_back({c, 1});
             else {
                 auto& f = match->f;
-                f.review |= c.review || f.base != c.base || f.exponent != c.exponent;
+                const bool agrees = f.base == c.base && f.exponent == c.exponent;
+                if (agrees)
+                    ++match->matching;
+                f.review |= c.review || !agrees;
                 f.box |= c.box;
                 ++match->passes;
             }
@@ -290,9 +298,20 @@ MathPage findMath(const cv::Mat& gray) {
     }
     for (auto& vote : votes) {
         auto& f = vote.f;
+        // A faint leading digit can disappear on one mask. Do not let the
+        // resulting suffix replace the larger expression or its review crop.
+        if (std::any_of(votes.begin(), votes.end(), [&](const Vote& other) {
+                const auto& b = other.f.box;
+                return b.area() > 1.15 * f.box.area() && (b & f.box).area() > .92 * f.box.area();
+            }))
+            continue;
         f.review |= vote.passes != 3;
         f.reason = f.review ? "ambiguous glyph or incomplete votes" : "three matching component passes";
         if (f.review) {
+            if (vote.matching >= 2 && (!f.exponent.empty() || vote.matching == vote.passes)) {
+                f.candidateBase = f.base;
+                f.candidateExponent = f.exponent;
+            }
             f.base.clear();
             f.exponent.clear();
         }

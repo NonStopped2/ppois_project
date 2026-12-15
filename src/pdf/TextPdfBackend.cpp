@@ -20,6 +20,17 @@ constexpr double width = 595.28;
 constexpr double height = 841.89;
 constexpr double margin = 52;
 constexpr double bottom = height - margin;
+constexpr double titleSize = 17;
+constexpr double equationSize = 21;
+constexpr double bodySize = 12;
+void accent(cairo_t* cr) {
+    cairo_set_source_rgb(cr, 0.05, 0.35, 0.32);
+}
+void rule(cairo_t* cr, double x, double y, double length) {
+    cairo_set_source_rgb(cr, 0.83, 0.87, 0.86);
+    cairo_rectangle(cr, x, y, length, .7);
+    cairo_fill(cr);
+}
 
 // Pango owns the surface for as long as a line (including a layout copy) needs it.
 PangoAttribute* reviewShape(const std::vector<unsigned char>& png, double size) {
@@ -92,8 +103,8 @@ class PageWriter {
     }
 
     void label(const std::string& text, double x, double y) {
-        prepare(text, 9.5, true);
-        cairo_set_source_rgb(context_.get(), 0.12, 0.32, 0.56);
+        prepare(text, 9, true);
+        accent(context_.get());
         cairo_move_to(context_.get(), x, y);
         pango_cairo_show_layout(context_.get(), layout_.get());
     }
@@ -105,11 +116,20 @@ class PageWriter {
         }
         y_ = margin;
         if (notes_) {
-            label("LECTURE2PDF   /   КОНСПЕКТ", margin, 32);
-            label(std::to_string(page_), width - margin - 24, 32);
-            cairo_set_source_rgb(cr, 0.76, 0.83, 0.91);
-            cairo_rectangle(cr, margin, 53, width - 2 * margin, 1);
-            cairo_fill(cr);
+            // Tiny ruled-page mark, and running furniture outside the text area.
+            accent(cr);
+            cairo_set_line_width(cr, 1.2);
+            cairo_rectangle(cr, margin + 1, 29, 12, 15);
+            cairo_stroke(cr);
+            for (int i = 0; i < 3; i++) {
+                cairo_rectangle(cr, margin + 3.5, 33 + 3 * i, i == 2 ? 4 : 7, 1);
+                cairo_fill(cr);
+            }
+            label("LECTURE2PDF", margin + 22, 31);
+            label("КОНСПЕКТ", width - margin - 57, 31);
+            rule(cr, margin, 56, width - 2 * margin);
+            rule(cr, margin, height - 42, width - 2 * margin);
+            label(std::to_string(page_), width - margin - 13, height - 31);
             y_ = 75;
         }
     }
@@ -124,39 +144,48 @@ class PageWriter {
     }
 
     void startSlide(std::size_t number) {
-        if (!notes_ || !page_ || y_ + 110 > bottom) {
+        if (!notes_ || !page_ || y_ + 166 > bottom) {
             newPage();
         } else {
-            y_ += 21;
+            y_ += 19;
         }
         if (notes_) {
-            label("СЛАЙД   " + std::to_string(number), margin, y_);
-            y_ += 20;
+            auto* cr = context_.get();
+            accent(cr);
+            cairo_rectangle(cr, margin, y_ + 1, 3, 11);
+            cairo_fill(cr);
+            label("СЛАЙД   " + std::to_string(number), margin + 10, y_);
+            if (number > 1)
+                rule(cr, margin + 86, y_ + 7, width - 2 * margin - 86);
+            y_ += 23;
         }
     }
 
     void paragraph(const std::string& text, bool heading = false, bool bullet = false,
-                   PangoAttrList* attrs = nullptr, bool display = false) {
-        const double size = heading ? 15 : display ? 17 : 12.5;
+                   PangoAttrList* attrs = nullptr, bool display = false, bool itemTitle = false) {
+        const double size = heading ? titleSize : display ? equationSize : bodySize;
         const double indent = bullet ? 18 : 0;
-        prepare(text, size, heading, indent);
+        prepare(text, size, heading || itemTitle, display ? 30 : indent);
         pango_layout_set_attributes(layout_.get(), attrs);
         // Page headers reuse layout_, so keep the wrapped lines alive across page breaks.
         std::unique_ptr<PangoLayout, decltype(&g_object_unref)> body(pango_layout_copy(layout_.get()),
                                                                      g_object_unref);
-        if (heading) {
+        if (heading || itemTitle || display) {
             int h = 0;
             pango_layout_get_size(body.get(), nullptr, &h);
-            const double required = double(h) / PANGO_SCALE + 4 * pango_layout_get_line_count(body.get()) + 34;
-            if (y_ + required > bottom && y_ > 96)
+            const double required =
+                double(h) / PANGO_SCALE + 4 * pango_layout_get_line_count(body.get()) + 34;
+            if (y_ + required > bottom && y_ > 100)
                 newPage();
         }
+        if (display)
+            y_ += 4;
         bool first = true;
         for (auto* it = pango_layout_get_lines_readonly(body.get()); it; it = it->next) {
             auto* line = static_cast<PangoLayoutLine*>(it->data);
             PangoRectangle bounds;
             pango_layout_line_get_extents(line, nullptr, &bounds);
-            const double advance = bounds.height / double(PANGO_SCALE) + 4;
+            const double advance = bounds.height / double(PANGO_SCALE) + (display ? 24 : heading ? 3 : 5);
             if (y_ + advance > bottom) {
                 newPage();
             }
@@ -165,13 +194,21 @@ class PageWriter {
             }
             first = false;
             auto* cr = context_.get();
-            cairo_set_source_rgb(cr, 0.09, 0.13, 0.19);
+            if (display) {
+                cairo_set_source_rgb(cr, .943, .969, .963);
+                cairo_rectangle(cr, margin, y_, width - 2 * margin, advance);
+                cairo_fill(cr);
+                accent(cr);
+                cairo_rectangle(cr, margin, y_, 2.5, advance);
+                cairo_fill(cr);
+            }
+            cairo_set_source_rgb(cr, 0.10, 0.145, 0.16);
             cairo_move_to(cr, display ? (width - bounds.width / double(PANGO_SCALE)) / 2 : margin + indent,
-                          y_ - bounds.y / double(PANGO_SCALE));
+                          y_ + (display ? 12 : 0) - bounds.y / double(PANGO_SCALE));
             pango_cairo_show_layout_line(cr, line);
             y_ += advance;
         }
-        y_ += heading ? 9 : 5;
+        y_ += heading || display ? 11 : itemTitle ? 2 : 6;
     }
 
     void block(const OcrBlock& b, size_t slide) {
@@ -180,7 +217,7 @@ class PageWriter {
         const bool heading = notes_ && b.kind == BlockKind::Heading;
         const bool display = notes_ && b.kind == BlockKind::DisplayMath;
         const bool bullet = notes_ && b.kind == BlockKind::Item && b.words.front().text == "•";
-        const double size = heading ? 15 : display ? 17 : 12.5;
+        const double size = heading ? titleSize : display ? equationSize : bodySize;
         std::string text;
         auto style = [&](PangoAttribute* a, guint start) {
             a->start_index = start;
@@ -202,20 +239,47 @@ class PageWriter {
                 } else
                     text += "[Формула на слайде " + std::to_string(slide) + " требует сверки]";
             } else {
+                const auto mathStart = text.size();
                 text += w.text;
+                if (notes_ && w.kind == WordKind::Formula) {
+                    style(pango_attr_family_new("DejaVu Serif"), mathStart);
+                    // Italicise Latin variables, keeping operators and numerals upright.
+                    for (size_t j = mathStart; j < text.size(); ++j) {
+                        if (text[j] >= 'a' && text[j] <= 'z') {
+                            auto* italic = pango_attr_style_new(PANGO_STYLE_ITALIC);
+                            italic->start_index = j;
+                            italic->end_index = j + 1;
+                            pango_attr_list_insert(attrs.get(), italic);
+                        }
+                    }
+                }
                 if (!w.exponent.empty()) {
                     if (notes_) {
                         const auto start = text.size();
                         text += w.exponent;
-                        style(pango_attr_rise_new(.4 * size * PANGO_SCALE), start);
+                        style(pango_attr_family_new("DejaVu Serif"), start);
+                        if (w.exponent.find_first_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos)
+                            style(pango_attr_style_new(PANGO_STYLE_ITALIC), start);
+                        style(pango_attr_rise_new((w.subscript ? -.22 : .45) * size * PANGO_SCALE), start);
                         style(pango_attr_scale_new(.72), start);
                     } else
-                        text += "^{" + w.exponent + "}";
+                        text += (w.subscript ? "_{" : "^{") + w.exponent + "}";
+                }
+                if (notes_ && w.kind == WordKind::Formula) {
+                    style(pango_attr_allow_breaks_new(false), mathStart);
                 }
             }
             text += w.suffix;
         }
-        paragraph(text, heading, bullet, attrs.get(), display);
+        const bool numbered = notes_ && b.kind == BlockKind::Item && !bullet && !text.empty() &&
+                              text.size() < 160 && text.back() == ':';
+        if (numbered) {
+            auto* color = pango_attr_foreground_new(3277, 22937, 20971);
+            color->start_index = 0;
+            color->end_index = b.words.front().text.size();
+            pango_attr_list_insert(attrs.get(), color);
+        }
+        paragraph(text, heading, bullet, attrs.get(), display, numbered);
     }
 
     void finish() {

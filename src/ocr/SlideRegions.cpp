@@ -70,7 +70,7 @@ std::vector<cv::Rect> fractions(const cv::Mat& gray) {
         for (auto b : parts) {
             int d = b.y + b.height / 2 - cy;
             if (b.x < bar.x - unit / 3 || b.br().x > bar.br().x + unit / 3 || b.height < unit * .32 ||
-                std::abs(d) > 1.36 * unit || std::abs(d) < .18 * unit)
+                std::abs(d) > 1.60 * unit || std::abs(d) < .18 * unit)
                 continue;
             if (d < 0) {
                 above |= b;
@@ -80,8 +80,8 @@ std::vector<cv::Rect> fractions(const cv::Mat& gray) {
                 ++m;
             }
         }
-        if (n < 2 || m < 2 || std::min(above.width, below.width) < unit || above.br().y < cy - .55 * unit ||
-            below.y > cy + .66 * unit)
+        if (n < 2 || m < 2 || std::min(above.width, below.width) < unit || above.br().y < cy - .95 * unit ||
+            below.y > cy + .95 * unit)
             continue;
         cv::Rect region = bar | above | below;
         auto found = std::find_if(rows.begin(), rows.end(), [&](auto r) {

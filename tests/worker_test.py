@@ -46,6 +46,7 @@ class WorkerTests(unittest.TestCase):
             ("0,01+0,0001+0,0001=0,01011",)*3,
             ("3.75", "3.75", "x = 3.75"),
             ("1+1=2", "1+1=2", "1+1=3"),
+            (r"\frac{x+y}{x\cdot y}", r"\frac{x+y}{x\cdot y}", "Xty_ x-y"),
         ]:
             self.assertFalse(check(a, b, context), a)
 

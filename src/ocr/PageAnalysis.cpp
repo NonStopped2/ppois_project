@@ -533,6 +533,9 @@ void markers(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
                            std::abs(line.words[1].bounds.y - r.y) < .2 * r.height;
         if (split)
             r |= box(line.words[1]);
+        // Repeated left-aligned variables are not numbered list markers.
+        if (line.words[split ? 2 : 1].text == "=")
+            continue;
         if (word.kind != WordKind::Text || r.width < .7 * r.height || r.width > 1.45 * r.height ||
             r.height < 14 || r.width > gray.cols * .08 || line.words[split ? 2 : 1].bounds.x < r.br().x)
             continue;

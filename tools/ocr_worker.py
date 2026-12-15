@@ -85,8 +85,15 @@ def checked_reading(first, second, context):
     a, b = expression(first), expression(second)
     if not a or not b or re.search(r"[0-9][a-zA-Z]{2}", a):
         return ""
-    if context.count("=") > a.count("=") or re.search(r"[+×·=]{2}", a):
+    if a.startswith(("×", "·", "/")) or context.count("=") > a.count("=") or re.search(r"[+×·=]{2}", a):
         return ""
+    # Do not let two identical model guesses silently replace a clear minus
+    # (especially a short stroke in a fraction denominator) by multiplication.
+    for sign, symbol in [("[-−]", "−"), (r"\+", "+")]:
+        visible = re.findall(r"(?<=[a-zA-Z0-9])\s*" + sign + r"\s*(?=[a-zA-Z0-9])", context)
+        if len(visible) > a.count(symbol):
+            return ""
+
     def decimals(v):
         return re.findall(r"[0-9]+[.,][0-9]+", v)
 

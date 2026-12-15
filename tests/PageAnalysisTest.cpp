@@ -202,6 +202,23 @@ TEST(PageAnalysis, FractionWithNoOcrWordsIsPreservedWhole) {
     EXPECT_GE(w.bounds.y + w.bounds.height, 358);
 }
 
+TEST(PageAnalysis, JoinsTwoOcrRowsAcrossSpacedFractionBar) {
+    cv::Mat gray(1050, 1400, CV_8UC1, white);
+    for (int y : {790, 845}) {
+        for (int x : {546, 605})
+            cv::rectangle(gray, {x, y, 20, 21}, black, cv::FILLED);
+    }
+    cv::line(gray, {515, 825}, {685, 825}, black, 2);
+    OcrResult result{"", {}, gray.cols, gray.rows,
+                     {{{word("Xty_", 515, 788, 170)}}, {{word("x-y", 545, 845, 80)}}}};
+    readExpressions(result, gray, nullptr);
+    ASSERT_EQ(result.blocks.size(), 1u);
+    auto& w = result.blocks.front().words.front();
+    EXPECT_EQ(w.reason, "fraction review");
+    EXPECT_LE(w.bounds.y, 790);
+    EXPECT_GE(w.bounds.y+w.bounds.height, 866);
+}
+
 TEST(PageAnalysis, EngineReuseAfterInvalidImage) {
     FileStorage storage;
     auto path = storage.newPath(".png");

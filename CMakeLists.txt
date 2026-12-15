@@ -37,6 +37,8 @@ if(LECTURE2PDF_WITH_TESSERACT)
     target_link_libraries(lecture2pdf_tesseract
         PUBLIC lecture2pdf lecture2pdf_processing PkgConfig::TESSERACT
         PRIVATE opencv_imgproc PkgConfig::PANGO)
+    add_executable(lecture2pdf_inspect examples/ocr_inspect.cpp)
+    target_link_libraries(lecture2pdf_inspect PRIVATE lecture2pdf_tesseract opencv_imgproc opencv_imgcodecs)
     add_executable(lecture2pdf_pdf_demo examples/pdf_demo.cpp)
     target_link_libraries(lecture2pdf_pdf_demo PRIVATE lecture2pdf_tesseract PkgConfig::LEPTONICA)
 endif()

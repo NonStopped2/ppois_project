@@ -156,6 +156,27 @@ void recoverLines(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& a
             continue;
         if (!region.light && covered > 0 && confidence(best) < 84)
             continue;
+        // A mask may cover only the first few words of a perfectly readable title.
+        // Never split a more complete, high-confidence line at the crop boundary.
+        bool keep = false;
+        for (auto& line : out.blocks) {
+            const auto prior = extent(line);
+            if (line.words.size() < 2 || confidence(line) < 82 ||
+                std::abs(center(prior) - center(r)) > .45 * r.height || (prior & r).area() < .42 * r.area())
+                continue;
+            const auto candidate = extent(best);
+            if (prior.width > 1.10 * candidate.width ||
+                (confidence(line) >= confidence(best) && prior.width >= .94 * candidate.width)) {
+                if (region.light && prior.y < gray.rows * .32 && prior.width > .25 * gray.cols &&
+                    cv::mean(gray(prior))[0] < 145) {
+                    line.kind = BlockKind::Heading;
+                    line.light = true;
+                }
+                keep = true;
+            }
+        }
+        if (keep)
+            continue;
         // Only replace words in the same physical line, not the other column.
         for (auto& line : out.blocks) {
             auto& words = line.words;

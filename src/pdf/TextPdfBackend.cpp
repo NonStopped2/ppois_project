@@ -368,6 +368,12 @@ void TextPdfBackend::write(const Document& document, const std::filesystem::path
                 while (notes && (b.kind == BlockKind::Body || b.kind == BlockKind::Item) &&
                        i + 1 < blocks.size() && blocks[i + 1].kind == BlockKind::Body &&
                        blocks[i + 1].column == b.column) {
+                    const auto& last = b.words.back().bounds;
+                    if (blocks[i + 1].words.empty())
+                        break;
+                    const auto& next = blocks[i + 1].words.front().bounds;
+                    if (next.y - last.y - last.height > 1.2 * std::max(last.height, next.height))
+                        break;
                     const auto line = blockText(b);
                     if (line.empty() || line.find_last_of(".:!?;") == line.size() - 1)
                         break;

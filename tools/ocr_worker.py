@@ -50,8 +50,12 @@ SUP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
 
 def expression(value, context=""):
     """Parse only supported TeX structures. Return safe Unicode or abstain."""
-    if not value or len(value) > 1024 or any(c in value for c in "⟦⟧∕"):
+    if not value or len(value) > 1024 or any(c in value for c in "⟦⟧∕①②③"):
         return ""
+    value = value.replace(r"\%", "%").replace(r"\ldots", "…").replace(r"\cdots", "…")
+    connectors = {"или":"①", "при":"②", "и":"③"}
+    value = re.sub(r"\\text\{\s*(или|при|и)\s*\}|(?<=\s)(или|при|и)(?=\s)",
+                   lambda m: connectors[m[1] or m[2]], value)
     value = value.replace(r"\mathrm{,}", ",").replace(r"{,}", ",")
     # Decode formatting only. Keep the final whitelist and balance checks.
     value = re.sub(r"(?<=\d)\s*\{\s*,\s*\}\s*(?=\d)", ",", value)
@@ -71,7 +75,10 @@ def expression(value, context=""):
     for symbol, table in [("_", SUB), ("^", SUP)]:
         value = re.sub(re.escape(symbol) + r"(?:\{([0-9]{1,3})\}|([0-9]))",
                        lambda m: (m[1] or m[2]).translate(table), value)
-    atom = r"[a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹().,|=±×·+−≤≥<>≈≠/]"
+    value = re.sub(r"_\{−([0-9]{1,3})\}", lambda m: "₋"+m[1].translate(SUB), value)
+    letters = dict(zip("inmkxy", "ⁱⁿᵐᵏˣʸ"))
+    value = re.sub(r"\^(?:\{([inmkxy])\}|([inmkxy]))", lambda m: letters[m[1] or m[2]], value)
+    atom = r"[a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,|=±×·+−≤≥<>≈≠/]"
     def balanced(part):
         stack = []
         previous = ""
@@ -99,7 +106,7 @@ def expression(value, context=""):
         return "⟦" + m[1] + "∕" + m[2] + "⟧"
     value = re.sub(r"\\(?:d|t)?frac\{(" + atom + r"+)\}\{(" + atom + r"+)\}", fraction, value)
     value = re.sub(r"\{(⟦[^⟦⟧]+⟧)\}", r"\1", value)
-    if not re.fullmatch("(?:" + atom + "|[⟦⟧∕])+", value) or not balanced(value):
+    if not re.fullmatch("(?:" + atom + "|[⟦⟧∕①②③])+", value) or not balanced(value):
         return ""
     if not re.search(r"[a-zA-Z0-9αβγδΔπθελσ∞]", value):
         return ""
@@ -111,6 +118,11 @@ def expression(value, context=""):
             return ""
     if re.search(r"[a-zA-Z]{4,}", value) or len(value) > 240:
         return ""
+    parts = re.split("[①②③]", value)
+    if len(parts) > 1 and any(not part or not re.search(r"[=<>≤≥≠]", part) for part in parts):
+        return ""
+    for word, token in connectors.items():
+        value = value.replace(token, f" {word} ")
     return value
 
 
@@ -630,10 +642,10 @@ class Reader:
             return ""
         pix_count = len(readings)
         if self.math is None:
-            from rapid_latex_ocr import LaTeXOCR
             files = [ROOT / f for f in ("image_resizer.onnx", "encoder.onnx", "decoder.onnx", "tokenizer.json")]
             if not all(p.is_file() for p in files):
                 return ""
+            from rapid_latex_ocr import LaTeXOCR
             self.math = LaTeXOCR(image_resizer_path=files[0], encoder_path=files[1],
                                   decoder_path=files[2], tokenizer_json=files[3])
             self.math.encoder_decoder.max_seq_len = 160
@@ -698,6 +710,15 @@ class Reader:
         return consensus(readings, hint, crop)
 
     def line(self, crop, context, heading=False):
+        result = self.read_line(crop, context, heading)
+        if heading and not result:
+            gray = crop.convert("L")
+            retry = ImageOps.autocontrast(gray, cutoff=1)
+            if retry.tobytes() != gray.tobytes():
+                result = self.read_line(retry, context, heading=True)
+        return result
+
+    def read_line(self, crop, context, heading=False):
         if self.text is None:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 1

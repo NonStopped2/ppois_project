@@ -107,3 +107,17 @@ TEST(ImageProcessor, KeepsTextOutsideFilledPanels) {
         EXPECT_EQ(image.pixels.size(), page.size());
     }
 }
+
+TEST(ImageProcessor, FindsSmallSlideAmongClassroomEdges) {
+    cv::Mat photo(900, 1400, CV_8UC3, cv::Scalar::all(50));
+    cv::line(photo, {0, 100}, {1399, 190}, cv::Scalar::all(175), 4);
+    cv::line(photo, {0, 720}, {1399, 760}, cv::Scalar::all(120), 6);
+    const std::array<cv::Point, 4> slide{{{450, 280}, {1005, 335}, {940, 625}, {510, 645}}};
+    cv::fillConvexPoly(photo, slide.data(), slide.size(), cv::Scalar::all(222));
+    for (int i = 0; i < 4; ++i)
+        cv::putText(photo, "Lecture Slide 123", {550, 395+45*i}, cv::FONT_HERSHEY_SIMPLEX,
+                    0.8, cv::Scalar::all(30), 2);
+    const auto fixed = ImageProcessor{}.process(photo);
+    EXPECT_TRUE(fixed.perspectiveCorrected);
+    EXPECT_LT(fixed.fullSize.cols, photo.cols / 2);
+}

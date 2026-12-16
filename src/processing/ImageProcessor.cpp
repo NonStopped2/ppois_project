@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <vector>
+#include <utility>
 
 namespace lecture2pdf {
 namespace {
@@ -75,8 +76,8 @@ bool isPlausibleSlide(const std::vector<cv::Point>& corners, cv::Size imageSize)
         const cv::Point2d previous = corners[(index + 3) % 4] - corner;
         const cv::Point2d next = corners[(index + 1) % 4] - corner;
         const double sideLength = cv::norm(next);
-        if (sideLength < shortEdge * 0.25 ||
-            std::abs(previous.dot(next)) > 0.65 * cv::norm(previous) * sideLength) {
+        if (sideLength < shortEdge * 0.14 ||
+            std::abs(previous.dot(next)) > 0.78 * cv::norm(previous) * sideLength) {
             return false;
         }
     }
@@ -125,44 +126,48 @@ std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
     cv::morphologyEx(edges, edges, cv::MORPH_CLOSE,
                      cv::getStructuringElement(cv::MORPH_RECT, {5, 5}));
 
-    std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(edges, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+    cv::Mat hsv, screen;
+    cv::cvtColor(thumbnail, hsv, cv::COLOR_BGR2HSV);
+    cv::inRange(hsv, cv::Scalar(0,0,120), cv::Scalar(180,95,255), screen);
+    cv::morphologyEx(screen, screen, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_RECT, {13,13}));
+    const double imageArea = size.area();
     std::vector<cv::Point> best;
-    const double imageArea = static_cast<double>(size.area());
-    double bestArea = 0.40 * imageArea;
-    for (const auto& contour : contours) {
-        const double outlineArea = cv::contourArea(contour);
-        if (outlineArea < bestArea * 0.9) {
-            continue;
+    double bestScore = 0;
+    for (const auto& map : {edges,screen}) {
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(map, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+        for (const auto& contour : contours) {
+            const double outline = cv::contourArea(contour);
+            if (outline < .09 * imageArea)
+                continue;
+            for (double epsilon : {.015,.025,.04}) {
+                std::vector<cv::Point> polygon;
+                cv::approxPolyDP(contour, polygon, epsilon * cv::arcLength(contour,true), true);
+                if (polygon.size()!=4 || !cv::isContourConvex(polygon))
+                    continue;
+                const double area = cv::contourArea(polygon);
+                if (area < .11*imageArea || area > .94*imageArea ||
+                    std::abs(outline-area) > .14*area || !isPlausibleSlide(polygon,size) ||
+                    !separatesSlideFromBackground(gray,polygon))
+                    continue;
+                cv::Mat mask=cv::Mat::zeros(size,CV_8U), ink;
+                cv::fillConvexPoly(mask,polygon,cv::Scalar(255));
+                cv::polylines(mask,polygon,true,cv::Scalar(0),borderMargin(size)*2);
+                cv::bitwise_and(mask,edges,ink);
+                const double density=cv::countNonZero(ink)/area;
+                if (density < .001)
+                    continue;
+                const double score=std::sqrt(area/imageArea)*std::min(density,.045);
+                if (score>bestScore) {
+                    best=polygon;
+                    bestScore=score;
+                }
+            }
         }
-        std::vector<cv::Point> polygon;
-        cv::approxPolyDP(contour, polygon, 0.02 * cv::arcLength(contour, true), true);
-        if (polygon.size() != 4 || !cv::isContourConvex(polygon)) {
-            continue;
-        }
-        const double signedArea = cv::contourArea(polygon, true);
-        const double area = std::abs(signedArea);
-        if (area <= bestArea || area > 0.94 * imageArea ||
-            std::abs(outlineArea - area) > 0.10 * area || !isPlausibleSlide(polygon, size) ||
-            !separatesSlideFromBackground(gray, polygon)) {
-            continue;
-        }
-
-        best = polygon;
-        bestArea = area;
     }
-    if (best.empty()) {
+    if (best.empty())
         return std::nullopt;
-    }
-
-    // A filled panel can look like a slide. Ignore its border and a few stray
-    // edges, but keep the full frame if cropping could discard a title or footer.
-    cv::fillConvexPoly(edges, best, cv::Scalar(0));
-    cv::polylines(edges, best, true, cv::Scalar(0), borderMargin(size));
-    const int edgeBudget = std::max(size.width, size.height) / 5;
-    if (cv::countNonZero(edges) > edgeBudget) {
-        return std::nullopt;
-    }
 
     if (cv::contourArea(best, true) < 0) {
         std::reverse(best.begin(), best.end());
@@ -190,6 +195,49 @@ cv::Mat rectify(const cv::Mat& pixels, const Corners& source) {
     cv::warpPerspective(pixels, corrected, cv::getPerspectiveTransform(source.data(), destination.data()),
                         {width, height});
     return corrected;
+}
+
+// If unreliable borders prevent a projective crop, deskew only when
+// rafts of text baselines in independent bands agree; never crop this fallback.
+cv::Mat deskewText(const cv::Mat& pixels) {
+    const double scale = std::min(1.0, double(detectionLongEdge)/std::max(pixels.rows,pixels.cols));
+    cv::Mat small, gray, ink;
+    cv::resize(pixels,small,{},scale,scale,cv::INTER_AREA);
+    if (std::min(small.cols,small.rows)<100)
+        return pixels;
+    cv::cvtColor(small,gray,cv::COLOR_BGR2GRAY);
+    cv::morphologyEx(gray,ink,cv::MORPH_BLACKHAT,
+                     cv::getStructuringElement(cv::MORPH_RECT,{17,7}));
+    cv::threshold(ink,ink,20,255,cv::THRESH_BINARY);
+    cv::dilate(ink,ink,cv::getStructuringElement(cv::MORPH_RECT,{11,3}));
+    std::vector<cv::Vec4i> lines;
+    cv::HoughLinesP(ink,lines,1,CV_PI/180,45,ink.cols*.12,ink.cols*.035);
+    std::vector<std::pair<double,int>> scores;
+    for (const auto& l : lines) {
+        const double a=std::atan2(double(l[3]-l[1]),double(l[2]-l[0]))*180/CV_PI;
+        if (std::abs(a)<=23)
+            scores.emplace_back(a,std::min(7,4*(l[1]+l[3])/ink.rows));
+    }
+    if (scores.size()<5)
+        return pixels;
+    std::sort(scores.begin(),scores.end());
+    const double angle=scores[scores.size()/2].first;
+    std::array<bool,8> bands{};
+    for (const auto& score : scores)
+        if (std::abs(score.first-angle)<=2)
+            bands[score.second]=true;
+    if (std::abs(angle)<1 || std::count(bands.begin(),bands.end(),true)<3 ||
+        scores[scores.size()*3/4].first-scores[scores.size()/4].first>4)
+        return pixels;
+    const cv::Point2f center(pixels.cols*.5f,pixels.rows*.5f);
+    const auto canvas=cv::RotatedRect(center,cv::Size2f(pixels.size()),float(angle)).boundingRect2f();
+    auto transform=cv::getRotationMatrix2D(center,angle,1);
+    transform.at<double>(0,2)+=(canvas.width-pixels.cols)*.5;
+    transform.at<double>(1,2)+=(canvas.height-pixels.rows)*.5;
+    cv::Mat result;
+    cv::warpAffine(pixels,result,transform,{cvCeil(canvas.width),cvCeil(canvas.height)},
+                   cv::INTER_LINEAR,cv::BORDER_CONSTANT,cv::Scalar(255,255,255));
+    return result;
 }
 
 cv::Mat resizeForOcr(const cv::Mat& pixels) {
@@ -239,7 +287,7 @@ ProcessedImage ImageProcessor::process(const cv::Mat& pixels) const {
         throw std::invalid_argument("Image processing requires a non-empty 8-bit BGR image");
     }
     const auto corners = findSlideCorners(pixels);
-    const auto page = corners ? rectify(pixels, *corners) : pixels;
+    const auto page = corners ? rectify(pixels, *corners) : deskewText(pixels);
     return {improveContrast(resizeForOcr(page)), corners.has_value(), page};
 }
 

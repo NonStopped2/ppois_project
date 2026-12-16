@@ -14,6 +14,16 @@ worker = runpy.run_path(str(script))
 
 
 class WorkerTests(unittest.TestCase):
+    def test_extended_expressions_keep_closed_notation(self):
+        parse = worker["expression"]
+        self.assertEqual(parse(r"\Delta(\hat{x})\leq10^i/2"), "Δ(x̂)≤10ⁱ/2")
+        self.assertEqual(parse(r"x_{-2}=5\%"), "x₋₂=5%")
+        self.assertEqual(parse(r"x=1,2,\ldots"), "x=1,2,…")
+        self.assertEqual(parse(r"x>0\text{или}y<0"), "x>0 или y<0")
+        self.assertEqual(parse(r"x=1\text{при}y=2"), "x=1 при y=2")
+        self.assertFalse(parse(r"x=1\text{unknown}y=2"))
+        self.assertFalse(parse("x=1①y=2"))
+
     def test_quality_runs_pix_first_and_limits_complex_pass(self):
         reader = worker["Reader"]()
         reader.window = 120

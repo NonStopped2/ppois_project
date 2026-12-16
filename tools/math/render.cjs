@@ -9,7 +9,12 @@ const {RegisterHTMLHandler} = require('mathjax-full/js/handlers/html.js');
 const svgpath = require('svgpath');
 
 function tex(input) {
-    if (!input || input.length > 240 || /[^a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹().,|=±×·+−≤≥<>≈≠/⟦⟧∕]/u.test(input))
+    if (!input || input.length > 240)
+        throw Error('unsupported formula');
+    const parts = input.split(/ (или|при|и) /u);
+    if (parts.length > 1)
+        return parts.map((p,i)=>i%2 ? '\\quad\\text{'+p+'}\\quad ' : tex(p)).join('');
+    if (/[^a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,|=±×·+−≤≥<>≈≠/⟦⟧∕]/u.test(input))
         throw Error('unsupported formula');
     const commands = {α:'alpha', β:'beta', γ:'gamma', δ:'delta', Δ:'Delta', π:'pi',
         θ:'theta', ε:'epsilon', λ:'lambda', σ:'sigma', '∞':'infty', '±':'pm', '×':'times',
@@ -19,8 +24,12 @@ function tex(input) {
     for (const [digits, mark] of [['₀₁₂₃₄₅₆₇₈₉','_'],['⁰¹²³⁴⁵⁶⁷⁸⁹','^']])
         value = value.replace(new RegExp('['+digits+']+', 'gu'),
             s => mark+'{'+Array.from(s, x=>digits.indexOf(x)).join('')+'}');
+    const exponents = {'ⁱ':'i','ⁿ':'n','ᵐ':'m','ᵏ':'k','ˣ':'x','ʸ':'y'};
+    value = value.replace(/₋_\{(\d+)\}/gu, '_{-$1}')
+        .replace(/[ⁱⁿᵐᵏˣʸ]/gu, c=>'^{' + exponents[c] + '}')
+        .replace(/%/gu, '\\%').replace(/…/gu, '\\ldots ');
     value = value.replace(/⟦([^⟦⟧∕]+)∕([^⟦⟧∕]+)⟧/gu,'\\frac{$1}{$2}');
-    if (/[⟦⟧∕̂]/u.test(value)) throw Error('invalid structure');
+    if (/[⟦⟧∕̂₋]/u.test(value)) throw Error('invalid structure');
     return value;
 }
 

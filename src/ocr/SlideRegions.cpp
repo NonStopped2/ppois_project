@@ -237,8 +237,29 @@ bool continuesBelow(const OcrResult& out, cv::Rect area, const std::string& valu
 
 OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::Rect r,
                   const std::string& context, bool fraction) {
-    auto rect = expand(r, std::max(4, gray.cols / 160),
-                       fraction ? std::max(4, gray.cols / 150) : std::max(3, gray.cols / 240), gray.size());
+    const int horizontal = std::clamp(r.height / 5, 4, std::max(4, gray.cols / 45));
+    const int vertical = std::clamp(r.height / (fraction ? 4 : 3), 4, std::max(4, gray.rows / 32));
+    auto rect = expand(r, horizontal, vertical, gray.size());
+    // Avoid feeding adjacent prose to the recognizer. Keep the unpadded PDF box.
+    for (const auto& line : out.blocks)
+        for (const auto& word : line.words) {
+            const auto neighbor = box(word);
+            if (!prose(word.text) || word.confidence < 70 || !(neighbor & r).empty() ||
+                (neighbor & rect).empty())
+                continue;
+            if (neighbor.br().y <= r.y) {
+                const int top = std::max(rect.y, neighbor.br().y);
+                rect.height = rect.br().y - top;
+                rect.y = top;
+            } else if (neighbor.y >= r.br().y)
+                rect.height = std::min(rect.height, neighbor.y - rect.y);
+            else if (neighbor.br().x <= r.x) {
+                const int left = std::max(rect.x, neighbor.br().x);
+                rect.width = rect.br().x - left;
+                rect.x = left;
+            } else if (neighbor.x >= r.br().x)
+                rect.width = std::min(rect.width, neighbor.x - rect.x);
+        }
     cv::Mat image = gray(rect);
     if (image.total() > 1100000) {
         double scale = std::sqrt(1100000. / image.total());

@@ -160,7 +160,76 @@ def count_plus_minus(crop):
     return count
 
 
-def validate(value, context, votes, crop):
+def verified_product(value, context, seen, predicted):
+    """One uncertain operand digit, with an independently fixed product."""
+    if len(seen) != 3 or len(predicted) != 3 or seen[-1] != predicted[-1]:
+        return False
+    # A dash can represent a misread product dot only if both engines
+    # also saw a symbolic product before the numerical substitution.
+    separator = re.search(r"\d[.,]\d+\s*([^\s\d])\s*\d+[.,]\d+", context)
+    if not separator or separator[1] not in "·×*":
+        symbolic = value.rsplit("=", 2)
+        if not (separator and separator[1] in "-−—–" and context.count("=") >= 2
+                and len(symbolic) == 3 and re.search(r"[·×]", symbolic[0])
+                and re.search(r"[-−—–]", context.rsplit("=", 2)[0])):
+            return False
+    if not re.search(r"(?:^|=)\d+[.,]\d+[·×]\d+[.,]\d+=\d+[.,]\d+\.?$", value):
+        return False
+    if any(len(a) != len(b) or a.index(",") != b.index(",")
+           for a, b in zip(seen, predicted)):
+        return False
+    # Zero multiplication cannot disambiguate an operand.
+    if any(not re.search("[1-9]", number) for number in predicted):
+        return False
+    return sum(x != y for a, b in zip(seen, predicted) for x, y in zip(a, b)) == 1
+
+
+def anchored_integers(value, context):
+    """Match literal terms, allowing OCR noise inside symbolic variable names."""
+    terms = r"(?<!\d)(\d+)\s*([+−-])"
+    expected = re.findall(terms, value)
+    if len(expected) < 3 or len(expected) != len(re.findall(r"\d+", value)):
+        return False
+    # A missing operator on the last RHS is tolerable only if earlier terms
+    # and the last literal immediately after '=' still agree.
+    lhs, eq, rhs = context.translate(str.maketrans("-—–", "−−−")).partition("=")
+    if (("<" in lhs and "≤" not in value and "<" not in value)
+            or (">" in lhs and "≥" not in value and ">" not in value)):
+        return False
+    if not eq or "=" in rhs or value.count("=") != 1:
+        return False
+    if re.findall(terms, lhs) != expected[:-1] or re.findall(terms, rhs):
+        return False
+    final = re.fullmatch(r"\s*\|?\s*(\d+)\s+[\w()̂]+\s*\|[.,]?\s*", rhs)
+    return bool(final and final[1] == expected[-1][0]
+                and re.match(r"\|\d+[+−]", value.split("=")[1])
+                and len(re.findall(terms, value.split("=")[1])) == 1)
+
+
+def terminal_fraction(value, other, crop):
+    """Check a complete fraction against a second engine and the right margin."""
+    core = normalize(value)
+    if (crop is None or not re.fullmatch(r"[≤≥]?⟦[^⟦⟧]+∕[^⟦⟧]+⟧", core)
+            or "̂" not in core or "|" not in core):
+        return False
+    if normalize(other) == core:
+        return True
+    # Rapid occasionally adds a phantom factor beyond the fraction bar.
+    if not re.fullmatch(re.escape(core) + r"[·×][a-zA-Z]̂?[⁰¹²³⁴⁵⁶⁷⁸⁹]*", normalize(other)):
+        return False
+    gray = np.asarray(crop.convert("L"))
+    ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    h, w = gray.shape
+    stats = cv2.connectedComponentsWithStats(ink)[2][1:]
+    bars = [x+width for x,y,width,height,_ in stats
+            if width > .65*w and width > 10*height and .3*h < y < .7*h]
+    if len(bars) != 1 or w-bars[0] > .25*h:
+        return False
+    return not any(x >= bars[0] and (height > .08*h or width > .08*h)
+                   for x,y,width,height,_ in stats)
+
+
+def validate(value, context, votes, crop, *, independent=False, fraction_checked=False):
     if not value or re.search(r"[0-9][a-zA-Z]{2}", value):
         return ""
     if (value.startswith(("×", "·", "/")) or context.count("=") > value.count("=")
@@ -182,6 +251,13 @@ def validate(value, context, votes, crop):
                 len(predicted) == len(seen) and
                 seen[:-1] == predicted[:-1] and len(seen[-1]) == len(predicted[-1]) and
                 sum(a != b for a, b in zip(seen[-1], predicted[-1])) <= 1)
+    product = (independent and exact and not re.search(r"[+÷/]", context) and
+               verified_product(value, context, seen, predicted))
+    if product:
+        # Keep model digits, never copy the differing digit from text OCR.
+        numbers = [v.replace(",", "," if "," in old else ".")
+                   for v, old in zip(predicted, numbers)]
+        verified = True
     if predicted:
         if seen != predicted and not verified:
             return ""
@@ -195,7 +271,7 @@ def validate(value, context, votes, crop):
         return ""
     elif re.search("[0-9]", value):
         digits = re.findall("[0-9]+", value)
-        if digits != re.findall("[0-9]+", context):
+        if digits != re.findall("[0-9]+", context) and not fraction_checked:
             # In noisy absolute values OCR can turn variables into digits.
             # Only trust repeated integer terms anchored by the same
             # following operator. Never drop a conflicting literal.
@@ -203,8 +279,9 @@ def validate(value, context, votes, crop):
                 return ""
             terms = r"(?<!\d)(\d+)\s*([+−-])"
             anchored = re.findall(terms, value)
-            if (len(anchored) < 2 or len(anchored) != len(digits) or
-                    anchored != re.findall(terms, context.replace("-", "−"))):
+            matched = (len(anchored) >= 2 and len(anchored) == len(digits)
+                       and anchored == re.findall(terms, context.replace("-", "−")))
+            if not matched and not (independent and anchored_integers(value, context)):
                 return ""
     for sign, symbol in [(r"[-−]", "−"), (r"\+", "+")]:
         visible = re.findall(r"(?<=[a-zA-Z0-9])\s*" + sign + r"\s*(?=[a-zA-Z0-9])", context)
@@ -217,7 +294,7 @@ def validate(value, context, votes, crop):
     return value
 
 
-def consensus(readings, context, crop=None):
+def consensus(readings, context, crop=None, *, pix_count=0):
     groups = {}
     for raw in readings:
         value = expression(raw, context)
@@ -228,7 +305,15 @@ def consensus(readings, context, crop=None):
     winner = max(groups.values(), key=len)
     if len(winner) < 2 or sum(len(g) == len(winner) for g in groups.values()) > 1:
         return ""
-    return validate(winner[0], context, len(winner), crop)
+    paired = (pix_count == 2 and len(readings) > 2 and
+              all(normalize(expression(v, context)) == normalize(winner[0])
+                  for v in readings[:2]))
+    other = expression(readings[-1], context) if paired else ""
+    independent = paired and normalize(other) == normalize(winner[0])
+    checked = (paired and not context.strip() and re.search("[0-9]", winner[0])
+               and terminal_fraction(winner[0], other, crop))
+    return validate(winner[0], context, len(winner), crop,
+                    independent=independent, fraction_checked=checked)
 
 
 def checked_reading(first, second, context):
@@ -516,8 +601,7 @@ class Reader:
         quality = discover and self.window == 120
         retry_deadline = None
         if quality:
-            # Empty OCR context makes a numeric veto impossible to resolve
-            # by repeating the same reading. Leave time for the rest of the
+            # Retrying without text hints has diminishing returns. Leave time for the rest of the
             # page. The parent still enforces the absolute slide deadline.
             if not hint.strip() and crop.width >= 3 * crop.height:
                 retry_deadline = time.monotonic() + self.window / 4
@@ -533,7 +617,9 @@ class Reader:
             if first:
                 readings.append(first)
                 alternate = scaled(deskew(clean))
-                if alternate.size != clean.size:
+                # Unsupported matrices cannot supply a valid second vote
+                # for the same structure. Go straight to the other engine.
+                if alternate.size != clean.size and r"\begin{matrix}" not in first:
                     second = self.pix_pass(alternate, seconds, retry_deadline)
                     if second:
                         readings.append(second)
@@ -556,6 +642,7 @@ class Reader:
         else:
             base = scaled(crop)
             samples = (base.point(lambda v: 255 if v > t else 0) for t in (145, 165))
+        attempted = set()
         for index, sample in enumerate(samples):
             extra = index >= 2
             start = time.monotonic()
@@ -565,7 +652,12 @@ class Reader:
                 break
             data = io.BytesIO()
             sample.save(data, "PNG")
-            pred, _ = self.math(data.getvalue())
+            payload = data.getvalue()
+            if quality:
+                if payload in attempted:
+                    continue
+                attempted.add(payload)
+            pred, _ = self.math(payload)
             if extra:
                 end = time.monotonic()
                 if self.window != 120:
@@ -582,9 +674,15 @@ class Reader:
                                 and all(normalize(expression(v, hint)) == normalize(value)
                                         for v in readings[:2])):
                             return expression(readings[0], hint)
-                    accepted = consensus(readings, hint, crop)
+                    accepted = consensus(readings, hint, crop, pix_count=pix_count)
                     if accepted:
                         return accepted
+                    # A third identical valid parse already reached every
+                    # voting threshold. More votes cannot repair a veto.
+                    if len(readings) >= 3:
+                        last = normalize(expression(pred, hint))
+                        if last and all(normalize(expression(r, hint)) == last for r in readings):
+                            return ""
                 elif len(readings) == 2:
                     accepted = consensus(readings, hint, crop) or self.second_opinion(crop, hint, readings)
                     if accepted:

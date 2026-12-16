@@ -80,6 +80,56 @@ class WorkerTests(unittest.TestCase):
         reader.pix_pass = Mock(return_value="x+y")
         self.assertFalse(reader.segmented(crop, "", cuts))
 
+    def test_product_requires_distinct_engines_and_exact_result(self):
+        vote = worker["consensus"]
+        value = r"b=2.50\cdot1.20=3.00"
+        hint = "b=2,58 · 1,20 = 3,00"
+        self.assertFalse(vote([value]*3, hint))
+        self.assertFalse(vote([value]*2 + ["?"], hint, pix_count=2))
+        self.assertEqual(vote([value]*3, hint, pix_count=2), "b=2,50·1,20=3,00")
+        for bad in ["2,58 - 1,20 = 3,00", "b=2,58 · 1,25 = 3,00", "2,58 + 1,20 = 3,00",
+                    "2,58 · 1,20 = 3,01", "2,58 · 1,20", "2,5 · 1,20 = 3,00"]:
+            self.assertFalse(vote([value]*3, bad, pix_count=2))
+        self.assertFalse(vote([r"2.5\cdot0.0=0.0"]*3, "2.6 · 0.0 = 0.0", pix_count=2))
+        self.assertFalse(vote([r"2.5\cdot2.0=6.0"]*3, "3.5 · 2.0 = 6.0", pix_count=2))
+
+    def test_symbolic_noise_needs_anchored_integer_terms(self):
+        vote = worker["consensus"]
+        raw = r"|2+\hat{u}|\geq|2-\hat{u}|=|2-\hat{v}|"
+        hint = "2+4(9)| > |2 — |a| = 2 69|."
+        self.assertTrue(vote([raw]*3, hint, pix_count=2))
+        self.assertFalse(vote([raw]*3, hint))
+        for bad in ["3+4| > |2 — a| = 2 69|.", "2+4| > |2 — a| = 3 69|.",
+                    "2+4| > |2 — a| = 2 + 69|.", "2+4| > |2 — a| = 2.69|."]:
+            self.assertFalse(vote([raw]*3, bad, pix_count=2))
+
+    def test_missing_hint_fraction_checks_trailing_ink(self):
+        from PIL import ImageDraw
+        vote = worker["consensus"]
+        raw = r"\frac{|\hat{u}|}{1+\hat{u}}"
+        readings = [raw, raw, raw + r"\cdot z"]
+        crop = Image.new("L", (260, 100), 255)
+        draw = ImageDraw.Draw(crop)
+        draw.rectangle((20, 49, 239, 51), fill=0)
+        self.assertTrue(vote(readings, "", crop, pix_count=2))
+        self.assertFalse(vote(readings, "2+u", crop, pix_count=2))
+        self.assertFalse(vote([raw]*2 + [raw+"+1"], "", crop, pix_count=2))
+        draw.rectangle((244, 30, 250, 55), fill=0)
+        self.assertFalse(vote(readings, "", crop, pix_count=2))
+
+    def test_no_duplicate_inference_or_repeated_numeric_veto(self):
+        reader = worker["Reader"]()
+        reader.window = 120
+        reader.secondary = False
+        reader.math = Mock(return_value=("x=5", 0))
+        crop = Image.new("L", (130, 45), 255)
+        self.assertFalse(reader.formula(crop, "x=5", True))
+        self.assertEqual(reader.math.call_count, 1)
+        reader.secondary = Mock(return_value="t=3.40")
+        reader.math = Mock(return_value=("t=3.40", 0))
+        self.assertFalse(reader.formula(Image.linear_gradient("L"), "t=3.48", True))
+        self.assertEqual(reader.math.call_count, 1)
+
     def test_strict_math(self):
         canon = worker["canonical"]
         self.assertEqual(canon(r"a\times 15^{p}"), "a×15^{p}")
@@ -92,7 +142,7 @@ class WorkerTests(unittest.TestCase):
         reader = worker["Reader"]()
         value = r"\delta(\hat{x})=\frac{\Delta(\hat{x})}{|\hat{x}|}"
         reader.math = Mock(return_value=(value, 0))
-        result = reader.formula(Image.new("L", (110, 30)), "unreadable", discover=True)
+        result = reader.formula(Image.linear_gradient("L").resize((110, 30)), "unreadable", discover=True)
         self.assertEqual(result, "δ(x̂)=⟦Δ(x̂)∕|x̂|⟧")
         self.assertEqual(reader.math.call_count, 2)
 
@@ -235,7 +285,7 @@ class WorkerTests(unittest.TestCase):
         reader = worker["Reader"]()
         reader.math = Mock(side_effect=[("?", 0), ("?", 0)] + [("x=4", 0)] * 3)
         reader.secondary = Mock(side_effect=RuntimeError())
-        self.assertEqual(reader.formula(Image.new("L", (120, 35)), "x=4", True), "x=4")
+        self.assertEqual(reader.formula(Image.linear_gradient("L").resize((120, 35)), "x=4", True), "x=4")
 
     def test_text_safeguards(self):
         propose = worker["propose"]

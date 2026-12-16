@@ -427,11 +427,14 @@ class Reader:
     def retry_available(self, now):
         return self.retry_remaining(now) > 0
 
-    def pix_pass(self, sample, seconds):
+    def pix_pass(self, sample, seconds, deadline=None):
         directory = ROOT.parent / "pix"
         if self.secondary is False or (self.secondary is None and not directory.is_dir()):
             return ""
-        deadline = time.monotonic() + seconds
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return ""
+        deadline = min(now + seconds, deadline) if deadline is not None else now + seconds
         try:
             if self.secondary is None:
                 self.secondary = PixReader(directory)
@@ -440,12 +443,12 @@ class Reader:
             self.secondary = False
             return ""
 
-    def segmented(self, crop, hint, cuts):
+    def segmented(self, crop, hint, cuts, deadline=None):
         # Each part must survive two independent image preparations.
         parts = []
         for part in chunks(crop, cuts):
             clean = clean_crop(part)
-            raw = self.pix_pass(clean, 16)
+            raw = self.pix_pass(clean, 16, deadline)
             context = hint if len(parts) == len(cuts) else ""
             # For a segmented chain the page-level continuesBelow check
             # must still confirm a trailing relation on the next line.
@@ -461,7 +464,7 @@ class Reader:
             alternate = scaled(deskew(clean))
             if alternate.size == clean.size:
                 return ""
-            check = expression(self.pix_pass(alternate, 16), context)
+            check = expression(self.pix_pass(alternate, 16, deadline), context)
             if normalize(value) != normalize(check):
                 return ""
             parts.append(value)
@@ -511,26 +514,34 @@ class Reader:
             return ""
         readings = []
         quality = discover and self.window == 120
+        retry_deadline = None
         if quality:
+            # Empty OCR context makes a numeric veto impossible to resolve
+            # by repeating the same reading. Leave time for the rest of the
+            # page. The parent still enforces the absolute slide deadline.
+            if not hint.strip() and crop.width >= 3 * crop.height:
+                retry_deadline = time.monotonic() + self.window / 4
             cuts = separators(crop)
             if (cuts and self.secondary is not False
                     and (self.secondary is not None or (ROOT.parent / "pix").is_dir())):
-                accepted = self.segmented(crop, hint, cuts)
+                accepted = self.segmented(crop, hint, cuts, retry_deadline)
                 if accepted or cuts[0][2] == " и ":
                     return accepted
             clean = clean_crop(crop)
             seconds = 16 if crop.width >= 3 * crop.height else 8
-            first = self.pix_pass(clean, seconds)
+            first = self.pix_pass(clean, seconds, retry_deadline)
             if first:
                 readings.append(first)
                 alternate = scaled(deskew(clean))
                 if alternate.size != clean.size:
-                    second = self.pix_pass(alternate, seconds)
+                    second = self.pix_pass(alternate, seconds, retry_deadline)
                     if second:
                         readings.append(second)
                         accepted = consensus(readings, hint, crop)
                         if accepted:
                             return accepted
+        if retry_deadline is not None and time.monotonic() >= retry_deadline:
+            return ""
         pix_count = len(readings)
         if self.math is None:
             from rapid_latex_ocr import LaTeXOCR
@@ -548,6 +559,8 @@ class Reader:
         for index, sample in enumerate(samples):
             extra = index >= 2
             start = time.monotonic()
+            if retry_deadline is not None and start >= retry_deadline:
+                break
             if extra and not self.retry_available(start):
                 break
             data = io.BytesIO()

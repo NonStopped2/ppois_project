@@ -22,6 +22,19 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(reader.formula(Image.new("L", (200, 40)), "", True), "⟦x∕y⟧")
         self.assertEqual([c.args[1] for c in reader.pix_pass.call_args_list], [16, 16])
 
+    def test_empty_context_deadline_does_not_affect_next_fragment(self):
+        from unittest.mock import patch
+        reader = worker["Reader"]()
+        reader.window = 120
+        reader.secondary = Mock(return_value="t=u")
+        reader.math = Mock(side_effect=AssertionError("exhausted retry budget"))
+        crop = Image.new("L", (200, 40))
+        with patch.object(worker["time"], "monotonic", side_effect=[0, 20, 31, 32]):
+            self.assertFalse(reader.formula(crop, "", True))
+        self.assertEqual(reader.secondary.call_count, 1)
+        self.assertEqual(reader.secondary.call_args.args[1], 30)
+        self.assertEqual(reader.formula(crop, "", True), "t=u")
+
     def test_quality_ambiguous_decimal_needs_both_engines(self):
         reader = worker["Reader"]()
         reader.window = 120

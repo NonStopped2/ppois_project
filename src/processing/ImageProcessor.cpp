@@ -109,6 +109,58 @@ bool separatesSlideFromBackground(const cv::Mat& gray, const std::vector<cv::Poi
     return brighterSides >= 3 || darkerSides >= 3;
 }
 
+// A bright slide body often has a darker title above it. Measure the
+// coloured band in projective coordinates, excluding the browser bar.
+std::optional<Corners> titledSlide(const cv::Mat& thumbnail, const cv::Mat& gray) {
+    cv::Mat body = gray > 165;
+    cv::morphologyEx(body, body, cv::MORPH_CLOSE, cv::getStructuringElement(cv::MORPH_RECT, {7, 7}));
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(body, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    if (contours.empty())
+        return std::nullopt;
+    auto largest = std::max_element(contours.begin(), contours.end(), [](const auto& a, const auto& b) {
+        return cv::contourArea(a) < cv::contourArea(b);
+    });
+    std::iter_swap(contours.begin(), largest);
+    for (const auto& contour : contours) {
+        const double area = cv::contourArea(contour);
+        if (area < .10 * gray.total())
+            continue;
+        std::vector<cv::Point> q;
+        cv::approxPolyDP(contour, q, .02 * cv::arcLength(contour, true), true);
+        if (q.size() != 4 || !cv::isContourConvex(q) || !isPlausibleSlide(q, gray.size()) ||
+            std::abs(cv::contourArea(q) - area) > .06 * area)
+            continue;
+        if (cv::contourArea(q, true) < 0)
+            std::reverse(q.begin(), q.end());
+        std::rotate(
+            q.begin(),
+            std::min_element(q.begin(), q.end(), [](auto a, auto b) { return a.x + a.y < b.x + b.y; }),
+            q.end());
+        Corners src;
+        std::copy(q.begin(), q.end(), src.begin());
+        Corners dst{{{0, 80}, {400, 80}, {400, 320}, {0, 320}}};
+        const auto transform = cv::getPerspectiveTransform(src.data(), dst.data());
+        cv::Mat title, hsv, ink;
+        cv::warpPerspective(thumbnail, title, transform, {400, 80});
+        cv::cvtColor(title, hsv, cv::COLOR_BGR2HSV);
+        cv::inRange(hsv, cv::Scalar(0, 82, 65), cv::Scalar(180, 255, 255), ink);
+        int start = 80;
+        for (int y = 75; y >= 0; --y) {
+            if (cv::countNonZero(ink.row(y)) < 60)
+                break;
+            start = y;
+        }
+        if (start < 2 || start > 66)
+            continue;
+        dst[0].y = dst[1].y = start - 1;
+        cv::perspectiveTransform(dst, src, transform.inv());
+        if (src[0].y >= 0 && src[1].y >= 0 && src[0].x >= 0 && src[1].x < gray.cols)
+            return src;
+    }
+    return std::nullopt;
+}
+
 std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
     const double scale = std::min(1.0, static_cast<double>(detectionLongEdge) /
                                        std::max(pixels.rows, pixels.cols));
@@ -121,6 +173,13 @@ std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
     cv::Mat gray;
     cv::cvtColor(thumbnail, gray, cv::COLOR_BGR2GRAY);
     cv::GaussianBlur(gray, gray, {5, 5}, 0);
+    if (auto slide = titledSlide(thumbnail, gray)) {
+        for (auto& pt : *slide) {
+            pt.x *= float(pixels.cols) / size.width;
+            pt.y *= float(pixels.rows) / size.height;
+        }
+        return slide;
+    }
     cv::Mat edges;
     cv::Canny(gray, edges, 40, 120);
     cv::morphologyEx(edges, edges, cv::MORPH_CLOSE,
@@ -186,8 +245,13 @@ std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
 }
 
 cv::Mat rectify(const cv::Mat& pixels, const Corners& source) {
-    const int width = cvRound(std::max(cv::norm(source[1] - source[0]), cv::norm(source[2] - source[3])));
+    int width = cvRound(std::max(cv::norm(source[1] - source[0]), cv::norm(source[2] - source[3])));
     const int height = cvRound(std::max(cv::norm(source[3] - source[0]), cv::norm(source[2] - source[1])));
+    // A side view foreshortens the horizontal axis. Limit the correction
+    // to landscape projectors with a substantial difference in side lengths.
+    const double shorter = std::min(cv::norm(source[3] - source[0]), cv::norm(source[2] - source[1]));
+    if (shorter < .93 * height && width >= height && width < 1.30 * height)
+        width = cvRound(std::min(1.30 * height, width * (height / shorter)));
     const auto right = static_cast<float>(width - 1);
     const auto bottom = static_cast<float>(height - 1);
     const Corners destination{{{0, 0}, {right, 0}, {right, bottom}, {0, bottom}}};
@@ -226,8 +290,9 @@ cv::Mat deskewText(const cv::Mat& pixels) {
     for (const auto& score : scores)
         if (std::abs(score.first-angle)<=2)
             bands[score.second]=true;
-    if (std::abs(angle)<1 || std::count(bands.begin(),bands.end(),true)<3 ||
-        scores[scores.size()*3/4].first-scores[scores.size()/4].first>4)
+    // Small rotations are already handled by line OCR; avoid a second resampling.
+    if (std::abs(angle) < 3 || std::count(bands.begin(), bands.end(), true) < 3 ||
+        scores[scores.size() * 3 / 4].first - scores[scores.size() / 4].first > 4)
         return pixels;
     const cv::Point2f center(pixels.cols*.5f,pixels.rows*.5f);
     const auto canvas=cv::RotatedRect(center,cv::Size2f(pixels.size()),float(angle)).boundingRect2f();

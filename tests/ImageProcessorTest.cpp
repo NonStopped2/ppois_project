@@ -121,3 +121,15 @@ TEST(ImageProcessor, FindsSmallSlideAmongClassroomEdges) {
     EXPECT_TRUE(fixed.perspectiveCorrected);
     EXPECT_LT(fixed.fullSize.cols, photo.cols / 2);
 }
+
+TEST(ImageProcessor, KeepsDarkTitleAboveBrightSlideBody) {
+    cv::Mat photo(900, 1400, CV_8UC3, cv::Scalar::all(55));
+    cv::rectangle(photo, {370, 220, 650, 80}, cv::Scalar(180, 80, 40), cv::FILLED);
+    cv::rectangle(photo, {370, 300, 650, 400}, cv::Scalar::all(224), cv::FILLED);
+    cv::putText(photo, "TITLE", {410, 275}, cv::FONT_HERSHEY_SIMPLEX, 1.5, cv::Scalar::all(255), 3);
+    cv::putText(photo, "Content", {425, 400}, cv::FONT_HERSHEY_SIMPLEX, 1.1, cv::Scalar::all(25), 3);
+    const auto fixed = ImageProcessor{}.process(photo);
+    ASSERT_TRUE(fixed.perspectiveCorrected);
+    ASSERT_NEAR(fixed.fullSize.rows, 480, 12);
+    EXPECT_LT(fixed.fullSize.at<cv::Vec3b>(25, 15)[2], 80);
+}

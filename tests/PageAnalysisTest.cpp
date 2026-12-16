@@ -353,3 +353,22 @@ TEST(PageAnalysis, FindsMathEvenWithNoOcrWordsAndRestoresScale) {
 #endif
 }
 } // namespace
+
+TEST(DisplayRecovery, RecoversPairedRowsWithoutEatingProse) {
+    cv::Mat page(800, 1200, CV_8U, cv::Scalar(230));
+    for (int y : {300, 380}) {
+        for (int x : {410, 480, 670, 740})
+            cv::rectangle(page, {x, y, 16, 36}, cv::Scalar(30), cv::FILLED);
+        cv::rectangle(page, {570, y + 9, 28, 3}, cv::Scalar(30), cv::FILLED);
+        cv::rectangle(page, {570, y + 19, 28, 3}, cv::Scalar(30), cv::FILLED);
+    }
+    OcrResult out;
+    out.blocks.push_back({{word("sentence", 410, 300, 96)}, BlockKind::Body});
+    recoverDisplayRows(out, page, nullptr);
+    ASSERT_EQ(out.blocks.size(), 2u);
+    EXPECT_EQ(out.blocks.front().words.front().text, "sentence");
+    EXPECT_EQ(out.blocks.back().kind, BlockKind::DisplayMath);
+    EXPECT_GT(out.blocks.back().words.front().bounds.y, 350);
+    recoverDisplayRows(out, page, nullptr);
+    EXPECT_EQ(out.blocks.size(), 2u);
+}

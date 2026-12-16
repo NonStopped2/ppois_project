@@ -128,6 +128,26 @@ OcrBlock readRegion(tesseract::TessBaseAPI& api, const cv::Mat& gray, const Regi
     return line;
 }
 
+// A separator can be segmented as an extra low-confidence OCR line.
+// Reject only a horizontally uniform strip or a duplicate over better text.
+void discardPanelNoise(OcrResult& out, const cv::Mat& gray) {
+    for (auto& line : out.blocks) {
+        const auto band = extent(line) & cv::Rect({}, gray.size());
+        if (band.width < .45 * gray.cols || band.width < 8 * band.height || band.height < 1 ||
+            confidence(line) >= 55 || cv::mean(gray(band))[0] >= 165)
+            continue;
+        cv::Mat difference;
+        auto pixels = gray(band);
+        cv::absdiff(pixels.colRange(4, band.width), pixels.colRange(0, band.width - 4), difference);
+        const bool duplicate = std::any_of(out.blocks.begin(), out.blocks.end(), [&](const auto& other) {
+            return confidence(other) > 65 && (extent(other) & band).area() > .5 * band.area();
+        });
+        if (duplicate || cv::countNonZero(difference > 20) < .012 * band.area())
+            line.words.clear();
+    }
+    prune(out.blocks);
+}
+
 void recoverLines(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
     for (auto& region : regions(gray)) {
         if (out.retries >= retryLimit - 3)
@@ -658,11 +678,42 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     full.release();
     if (!math.hasAtlas)
         out.decisions.push_back("no math templates");
+    if (page.perspectiveCorrected)
+        discardPanelNoise(out, gray);
     recoverLines(out, gray, api);
     const ProcessedImage source{page.pixels, page.perspectiveCorrected, large ? page.pixels : page.fullSize};
     if (models)
         models->startPage();
+    if (page.perspectiveCorrected)
+        recoverDisplayRows(out, gray, models, &api);
+    auto covered = [&](const Formula& f) {
+        if (!page.perspectiveCorrected)
+            return false;
+        const double scale = double(gray.cols) / source.fullSize.cols;
+        cv::Rect r(cvRound(f.box.x * scale), cvRound(f.box.y * scale), cvRound(f.box.width * scale),
+                   cvRound(f.box.height * scale));
+        for (const auto& l : out.blocks)
+            for (const auto& w : l.words) {
+                auto overlap = (box(w) & r).area();
+                if (f.review && w.kind == WordKind::Text && overlap > .35 * r.area() && w.confidence >= 70 &&
+                    (w.text.find('%') != std::string::npos ||
+                     (w.text.size() > 3 && w.text.find_first_of("=<>^") == std::string::npos &&
+                      box(w).width > 2 * r.width)))
+                    return true;
+                if (overlap < .7 * r.area())
+                    continue;
+                if (l.kind == BlockKind::DisplayMath)
+                    return true;
+                // Do not reinterpret a digit inside a decimal as a separate equation.
+                if (f.review && w.text.find_first_not_of("0123456789.,") == std::string::npos &&
+                    w.text.find_first_of(",.") != std::string::npos && w.text.size() > 4)
+                    return true;
+            }
+        return false;
+    };
     for (auto& f : math.formulas) {
+        if (covered(f))
+            continue;
         if (models && models->enabled())
             checkFormula(f, source.fullSize, *models, out);
         insertMath(out, source, f);
@@ -670,7 +721,8 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     if (models && models->enabled())
         recoverPanels(out, page.pixels, gray, *models);
     for (auto& f : math.definitions)
-        insertMath(out, source, f, true);
+        if (!covered(f))
+            insertMath(out, source, f, true);
     clean(out);
     markers(out, gray, api);
     // Rule out broken panel edges, but retain real punctuation in sentences.
@@ -766,7 +818,10 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     for (auto& l : out.blocks) {
         if (models && models->enabled() && l.kind == BlockKind::DisplayMath && l.words.size() == 1 &&
             l.words.front().kind == WordKind::Formula && l.words.front().exponent.empty() &&
-            l.words.front().suffix.empty()) {
+            l.words.front().suffix.empty() &&
+            // The path-only renderer has no Cyrillic glyphs. Let Pango
+            // typeset expressions with connecting words directly.
+            l.words.front().text.find_first_of("\xd0\xd1") == std::string::npos) {
             l.drawing = models->read('R', {}, l.words.front().text);
             if (!l.drawing.empty())
                 out.decisions.push_back("MathJax paths received");

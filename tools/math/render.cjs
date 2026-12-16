@@ -14,18 +14,19 @@ function tex(input) {
     const parts = input.split(/ (или|при|и) /u);
     if (parts.length > 1)
         return parts.map((p,i)=>i%2 ? '\\quad\\text{'+p+'}\\quad ' : tex(p)).join('');
-    if (/[^a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,|=±×·+−≤≥<>≈≠/⟦⟧∕]/u.test(input))
+    if (/[^a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋₊ᵢₙₘₖₓᵧ⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,|=±×·+−≤≥<>≈≠/⟦⟧∕]/u.test(input))
         throw Error('unsupported formula');
     const commands = {α:'alpha', β:'beta', γ:'gamma', δ:'delta', Δ:'Delta', π:'pi',
         θ:'theta', ε:'epsilon', λ:'lambda', σ:'sigma', '∞':'infty', '±':'pm', '×':'times',
         '·':'cdot', '≤':'leq', '≥':'geq', '≈':'approx', '≠':'neq'};
     let value = input.replace(/([a-zA-Z])̂/gu,'\\hat{$1}').replace(/−/g,'-')
         .replace(/(\d),(?=\d)/g,'$1{,}').replace(/[αβγδΔπθελσ∞±×·≤≥≈≠]/gu, c=>'\\'+commands[c]+' ');
-    for (const [digits, mark] of [['₀₁₂₃₄₅₆₇₈₉','_'],['⁰¹²³⁴⁵⁶⁷⁸⁹','^']])
-        value = value.replace(new RegExp('['+digits+']+', 'gu'),
-            s => mark+'{'+Array.from(s, x=>digits.indexOf(x)).join('')+'}');
+    const sub = '₀₁₂₃₄₅₆₇₈₉₋₊ᵢₙₘₖₓᵧ';
     const exponents = {'ⁱ':'i','ⁿ':'n','ᵐ':'m','ᵏ':'k','ˣ':'x','ʸ':'y'};
-    value = value.replace(/₋_\{(\d+)\}/gu, '_{-$1}')
+    value = value.replace(/[₀-₉₋₊ᵢₙₘₖₓᵧ]+/gu, s =>
+        '_{' + Array.from(s, x => '0123456789-+inmkxy'[sub.indexOf(x)]).join('') + '}')
+        .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+/gu, s =>
+            '^{' + Array.from(s, x => '⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(x)).join('') + '}')
         .replace(/[ⁱⁿᵐᵏˣʸ]/gu, c=>'^{' + exponents[c] + '}')
         .replace(/%/gu, '\\%').replace(/…/gu, '\\ldots ');
     value = value.replace(/⟦([^⟦⟧∕]+)∕([^⟦⟧∕]+)⟧/gu,'\\frac{$1}{$2}');

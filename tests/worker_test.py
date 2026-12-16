@@ -23,6 +23,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(parse(r"x=1\text{при}y=2"), "x=1 при y=2")
         self.assertFalse(parse(r"x=1\text{unknown}y=2"))
         self.assertFalse(parse("x=1①y=2"))
+        self.assertEqual(parse(r"\hat{x}=a_na_{n-1}\ldots a_0,a_{-1}a_{-2}\ldots"), "x̂=aₙaₙ₋₁…a₀,a₋₁a₋₂…")
+        self.assertFalse(parse(r"a_{n-}=1"))
 
     def test_quality_runs_pix_first_and_limits_complex_pass(self):
         reader = worker["Reader"]()

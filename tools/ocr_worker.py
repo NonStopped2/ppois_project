@@ -76,9 +76,13 @@ def expression(value, context=""):
         value = re.sub(re.escape(symbol) + r"(?:\{([0-9]{1,3})\}|([0-9]))",
                        lambda m: (m[1] or m[2]).translate(table), value)
     value = re.sub(r"_\{−([0-9]{1,3})\}", lambda m: "₋"+m[1].translate(SUB), value)
+    # Preserve the entire subscript, including the offset in a_{n-1}.
+    indices = str.maketrans("inmkxy+-−", "ᵢₙₘₖₓᵧ₊₋₋")
+    value = re.sub(r"_(?:\{([inmkxy](?:[+−][0-9]{1,3})?)\}|([inmkxy]))",
+                   lambda m: (m[1] or m[2]).translate(indices).translate(SUB), value)
     letters = dict(zip("inmkxy", "ⁱⁿᵐᵏˣʸ"))
     value = re.sub(r"\^(?:\{([inmkxy])\}|([inmkxy]))", lambda m: letters[m[1] or m[2]], value)
-    atom = r"[a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,|=±×·+−≤≥<>≈≠/]"
+    atom = r"[a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋₊ᵢₙₘₖₓᵧ⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,|=±×·+−≤≥<>≈≠/]"
     def balanced(part):
         stack = []
         previous = ""
@@ -710,15 +714,6 @@ class Reader:
         return consensus(readings, hint, crop)
 
     def line(self, crop, context, heading=False):
-        result = self.read_line(crop, context, heading)
-        if heading and not result:
-            gray = crop.convert("L")
-            retry = ImageOps.autocontrast(gray, cutoff=1)
-            if retry.tobytes() != gray.tobytes():
-                result = self.read_line(retry, context, heading=True)
-        return result
-
-    def read_line(self, crop, context, heading=False):
         if self.text is None:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 1

@@ -13,6 +13,23 @@ def norm(text):
     return re.sub(r"\s+", "", unicodedata.normalize("NFC", text))
 
 
+def score_words(reference, text):
+    """Count reference words in order, ignoring punctuation and formula insertions."""
+    words = re.findall(r"[а-яё]+", text.lower())
+    row = [0] * (len(words) + 1)
+    for expected in reference.lower().split():
+        prev, row = row, [0]
+        for j, actual in enumerate(words):
+            row.append(max(prev[j + 1], row[-1], prev[j] + (actual == expected)))
+    return row[-1], len(reference.split())
+
+
+def split_notes(text):
+    labels = list(re.finditer(r"(?m)^[ \t]*СЛАЙД[ \t]+(\d+)[ \t]*$", text))
+    return {int(label[1]): text[label.end():labels[i+1].start() if i+1<len(labels) else len(text)]
+            for i, label in enumerate(labels)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -32,29 +49,35 @@ def main():
             pdf = Path(directory) / "result.pdf"
             mode = [] if args.mode == "scan" else ["--" + args.mode]
             started = time.monotonic()
-            subprocess.run([args.binary.resolve(), *mode, pdf, *images], check=True)
+            subprocess.run([args.binary.resolve(), *mode, pdf, *images], check=True, stdout=subprocess.DEVNULL)
             seconds = time.monotonic()-started
             received = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True).split("\f")
             report = {"lecture": lecture["name"], "seconds": round(seconds, 2),
                       "pdf_pages": len(received)-1, "source_photos": len(pages), "checks": []}
             text = norm("".join(received))
             offset = 0
+            notes = split_notes("".join(received))
+            if args.mode == "notes" and list(notes) != list(range(1, len(pages) + 1)):
+                raise ValueError("Unexpected slide labels")
             consumed = set()
             for index, page in enumerate(pages, 1):
-                entry = {"page": index}
+                raw = notes.get(index, "") if args.mode == "notes" else (
+                    received[index-1] if args.mode == "scan" else "".join(received))
+                if args.mode != "text":
+                    consumed.clear()
+                target = norm(raw)
+                entry = {"page": index, "words": score_words(page.get("words", ""), raw)}
                 for key in ("heading", "prose", "formulas"):
                     queries = page.get(key, [])
-                    target = text if args.mode != "scan" else norm(received[index-1] if index < len(received) else "")
                     entry[key] = []
                     for query in queries:
                         q = norm(query)
-                        if key != "formulas" or args.mode == "scan":
+                        if key != "formulas":
                             entry[key].append(bool(q) and q in target)
                             continue
                         # Count each concrete text-layer occurrence at most once.
-                        # Notes can reflow, so there is no reliable page attribution.
                         hit = next((m.span() for m in re.finditer(re.escape(q), target)
-                                    if m.span() not in consumed), None) if q else None
+                                    if all(m.end() <= a or m.start() >= b for a, b in consumed)), None) if q else None
                         entry[key].append(hit is not None)
                         if hit is not None:
                             consumed.add(hit)
@@ -68,6 +91,8 @@ def main():
                     if hit >= 0:
                         offset = hit + len(norm(anchor))
                 report["checks"].append(entry)
+            report["words_found"] = sum(x["words"][0] for x in report["checks"])
+            report["words_total"] = sum(x["words"][1] for x in report["checks"])
             print(json.dumps(report, ensure_ascii=False))
     print(json.dumps({"formulas_found": formulas, "formulas_total": total}))
     return int(formulas < args.min_formulas)

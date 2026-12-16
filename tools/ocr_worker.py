@@ -53,7 +53,16 @@ def expression(value, context=""):
     if not value or len(value) > 1024 or any(c in value for c in "⟦⟧∕"):
         return ""
     value = value.replace(r"\mathrm{,}", ",").replace(r"{,}", ",")
-    value = re.sub(r"\\(?:left|right)(?=[()|])|\\[,;! ]", "", value)
+    # Decode formatting only. Keep the final whitelist and balance checks.
+    value = re.sub(r"(?<=\d)\s*\{\s*,\s*\}\s*(?=\d)", ",", value)
+    value = re.sub(r"\\(?:bigg?|Bigg?|left|right)\s*(?=[|()])", "", value)
+    value = re.sub(r"\\(?:quad|qquad|textstyle)(?![A-Za-z])|\\[,:;! ]|~", " ", value)
+    value = re.sub(r"(?:\\mathop\s*)?\{\s*([=<>])\s*\}", r"\1", value)
+    value = re.sub(r"\\(widehat|hat)\s+([a-zA-Z])\b", r"\\\1{\2}", value)
+    # Single-cell wrappers only, never flatten matrices or multi-line arrays.
+    cell = re.fullmatch(r"\s*\\begin\{array\}\s*\{\s*[lcr]\s*\}\s*\{(.*)\}\s*\\end\{array\}\s*", value)
+    if cell and "&" not in value and r"\\" not in value:
+        value = cell[1]
     value = re.sub(r"\\([A-Za-z]+)", lambda m: SYMBOLS.get(m[1], m[0]), value)
     value = "".join(value.split()).replace("-", "−")
     # Only remove redundant groups around a single hatted variable.
@@ -347,12 +356,18 @@ class Reader:
         self.window = int(os.environ.get("LECTURE2PDF_OCR_SECONDS", "60"))
         self.extra_limit = 5 + .5 * (self.window - 25)
 
-    def retry_available(self, now):
+    def retry_remaining(self, now):
+        # At maximum quality LocalModels.startPage owns the per-slide deadline.
+        if self.window == 120:
+            return self.window
         # Keep the first two passes available for later expressions on slow
         # CPUs. Charge only extra passes, never reset at a request boundary.
         while self.retries and self.retries[0][0] <= now - self.window:
             self.retries.popleft()
-        return sum(cost for _, cost in self.retries) < self.extra_limit
+        return self.extra_limit - sum(cost for _, cost in self.retries)
+
+    def retry_available(self, now):
+        return self.retry_remaining(now) > 0
 
     def second_opinion(self, crop, hint, readings):
         directory = ROOT.parent / "pix"
@@ -362,9 +377,9 @@ class Reader:
             return ""
         for attempt in range(2):
             start = time.monotonic()
-            if not self.retry_available(start):
+            remaining = self.retry_remaining(start)
+            if remaining <= 0:
                 break
-            remaining = self.extra_limit - sum(cost for _, cost in self.retries)
             try:
                 if self.secondary is None:
                     self.secondary = PixReader(directory)
@@ -379,7 +394,8 @@ class Reader:
                 return ""
             finally:
                 end = time.monotonic()
-                self.retries.append((end, end - start))
+                if self.window != 120:
+                    self.retries.append((end, end - start))
             if not result:
                 break
             readings.append(result)
@@ -416,7 +432,8 @@ class Reader:
             pred, _ = self.math(data.getvalue())
             if extra:
                 end = time.monotonic()
-                self.retries.append((end, end - start))
+                if self.window != 120:
+                    self.retries.append((end, end - start))
             if discover:
                 readings.append(pred)
                 if len(readings) == 2:

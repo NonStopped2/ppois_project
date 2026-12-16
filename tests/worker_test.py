@@ -46,6 +46,23 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(reader.formula(Image.new("L", (120, 35)), "unknown", True))
         self.assertEqual(reader.math.call_count, 2)
 
+    def test_formatting_variants(self):
+        parse = worker["expression"]
+        self.assertEqual(parse(r"\widehat { a } = 1 7 { , } 6 2 ."), "â=17,62.")
+        self.assertEqual(parse(r"\frac{m \: + \: n}{m-n}"), "⟦m+n∕m−n⟧")
+        self.assertEqual(parse(r"\Delta(z) \mathop { = } a ~ + ~ b"), "Δ(z)=a+b")
+        self.assertEqual(parse(r"\begin{array} { r } { \big |x\big | { = } 2 } \end{array}"), "|x|=2")
+        self.assertFalse(parse(r"\begin{array}{r}{a\\b}\end{array}"))
+        self.assertFalse(parse(r"\begin{array}{r}{a&b}\end{array}"))
+        self.assertFalse(parse(r"\textstyle\input{foo}"))
+
+    def test_maximum_quality_uses_page_deadline(self):
+        reader = worker["Reader"]()
+        reader.window, reader.extra_limit = 120, 52.5
+        reader.retries.append((90, 60))
+        self.assertTrue(reader.retry_available(91))
+        self.assertGreaterEqual(reader.retry_remaining(91), 8)
+
     def test_numeric_consistency(self):
         check = worker["checked_reading"]
         correct = r"\hat{a}=0,173+17,45-0,004=17,619."

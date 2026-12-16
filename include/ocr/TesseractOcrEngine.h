@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ocr/IOcrEngine.h"
+#include "ocr/LocalModels.h"
 #include "processing/ImageProcessor.h"
 
 #include <tesseract/baseapi.h>
@@ -19,8 +20,10 @@ private:
     // Leaves the recognized page in Tesseract for the PDF renderer.
     cv::Size recognizePage(const std::filesystem::path& path);
 
+    void recognizeFull(const ProcessedImage& page);
     tesseract::TessBaseAPI engine_;
     ImageProcessor processor_;
+    LocalModels models_;
 };
 
 } // namespace lecture2pdf

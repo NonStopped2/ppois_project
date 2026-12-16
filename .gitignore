@@ -5,3 +5,4 @@
 .DS_Store
 .env
 __pycache__/
+/tools/math/node_modules/

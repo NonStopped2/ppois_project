@@ -304,8 +304,66 @@ def variants(crop, numeric=False):
         yield base.point(lambda v: 255 if v > t else 0)
 
 
+def separators(crop):
+    """Find isolated equals signs or Cyrillic и between mathematical clauses."""
+    w, h = crop.size
+    if h < 20 or w < 3 * h:
+        return []
+    gray = np.asarray(crop.convert("L"))
+    ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    stats = cv2.connectedComponentsWithStats(ink)[2][1:]
+    if len(stats) > 400:
+        return []
+    bars = []
+    joins = []
+    for x, y, width, height, area in stats:
+        if not (.08*w < x and x+width < .92*w):
+            continue
+        band = ink[:, x:x+width]
+        if (w >= 6*h and .13*h < width < .45*h and width >= 6*height
+                and .32*h < y < .68*h and area >= .60*width*height):
+            bars.append((x, y, width, height))
+        if not (.22*h < height < .6*h and .65*height < width < 1.18*height):
+            continue
+        if np.count_nonzero(band) != area or not .28*w < x < .72*w:
+            continue
+        # The conjunction has two vertical stems and a rising diagonal.
+        glyph = cv2.resize(band[y:y+height], (12, 12), interpolation=cv2.INTER_AREA) > 127
+        if (glyph[:, :3].mean(axis=0).max() > .85 and glyph[:, -3:].mean(axis=0).max() > .85
+                and np.fliplr(glyph)[2:10, 2:10].trace() >= 6
+                and glyph[:3, 3:6].mean() < .18 and glyph[-3:, 6:9].mean() < .18):
+            joins.append((x, x+width, " и "))
+    cuts = []
+    for x, y, width, height in bars:
+        for u, v, length, depth in bars:
+            if (abs(x-u) <= .1*width and abs(width-length) <= .1*width
+                    and .18*width <= v-y <= .45*width and v > y+height
+                    and np.count_nonzero(ink[:, x:x+width]) ==
+                    np.count_nonzero(ink[y:v+depth, x:x+width])):
+                cuts.append((min(x,u), max(x+width,u+length), "="))
+    # Only split chains containing long fraction bars. Plain arithmetic
+    # benefits more from seeing the full equation (including its result).
+    if not any(width > h and width > 6*height for _, _, width, height, _ in stats):
+        cuts = []
+    cuts = sorted(joins or cuts)
+    if not 1 <= len(cuts) <= 3:
+        return []
+    gap = max(2, h//18)
+    if any(ink[:, a-gap:a].any() or ink[:, b:b+gap].any() for a, b, _ in cuts):
+        return []
+    return cuts
+
+
+def chunks(crop, cuts):
+    start = 0
+    for a, b, _ in cuts:
+        yield crop.crop((start, 0, a, crop.height))
+        start = b
+    yield crop.crop((start, 0, crop.width, crop.height))
+
+
 class PixReader:
-    """Lazy second opinion. Only load the pinned, local, non-KV ONNX pair."""
+    """Formula recognizer. Only load the pinned, local, non-KV ONNX pair."""
     def __init__(self, path):
         from tokenizers import Tokenizer
         opts = ort.SessionOptions()
@@ -323,7 +381,7 @@ class PixReader:
         tensor = np.asarray(image, np.float32).transpose(2, 0, 1) / 127.5 - 1
         states = self.encoder.run(None, {"pixel_values": tensor[None]})[0]
         ids = [1]
-        for _ in range(128):
+        for _ in range(256):
             if time.monotonic() >= deadline:
                 break
             logits = self.decoder.run(["logits"], {"input_ids": np.asarray([ids], np.int64),
@@ -369,33 +427,76 @@ class Reader:
     def retry_available(self, now):
         return self.retry_remaining(now) > 0
 
-    def second_opinion(self, crop, hint, readings):
+    def pix_pass(self, sample, seconds):
         directory = ROOT.parent / "pix"
-        if self.secondary is None and not directory.is_dir():
+        if self.secondary is False or (self.secondary is None and not directory.is_dir()):
             return ""
-        if self.secondary is False:
+        deadline = time.monotonic() + seconds
+        try:
+            if self.secondary is None:
+                self.secondary = PixReader(directory)
+            return self.secondary(sample, deadline)
+        except Exception:
+            self.secondary = False
             return ""
+
+    def segmented(self, crop, hint, cuts):
+        # Each part must survive two independent image preparations.
+        parts = []
+        for part in chunks(crop, cuts):
+            clean = clean_crop(part)
+            raw = self.pix_pass(clean, 16)
+            context = hint if len(parts) == len(cuts) else ""
+            # For a segmented chain the page-level continuesBelow check
+            # must still confirm a trailing relation on the next line.
+            if not hint.strip() and len(parts) == len(cuts) and cuts[0][2] == "=":
+                tail = raw.rstrip()
+                if tail.endswith("="):
+                    context = "="
+                elif re.search(r"\\le(?:q(?:slant)?)?$", tail):
+                    context = "<"
+            value = expression(raw, context)
+            if not value:
+                return ""
+            alternate = scaled(deskew(clean))
+            if alternate.size == clean.size:
+                return ""
+            check = expression(self.pix_pass(alternate, 16), context)
+            if normalize(value) != normalize(check):
+                return ""
+            parts.append(value)
+        mixed = cuts[0][2] == " и "
+        if mixed and not all(re.fullmatch(r"[a-zA-Z]̂?[≠=<>≤≥]−?\d+", v) for v in parts):
+            return ""
+        joined = parts[0]
+        for (_, _, sign), part in zip(cuts, parts[1:]):
+            if joined.endswith(("=", "≤", "≥")) or part.startswith(("=", "≤", "≥")):
+                return ""
+            joined += sign + part
+        if len(joined) > 240:
+            return ""
+        if mixed and not re.search(r"\d", hint):
+            # Reject extra operators even when text OCR missed all digits.
+            if any(hint.count(op) > joined.count(op) for op in ("=", "+", "−", "-")):
+                return ""
+            return joined
+        return validate(joined, hint, 2, crop)
+
+    def second_opinion(self, crop, hint, readings):
         for attempt in range(2):
             start = time.monotonic()
             remaining = self.retry_remaining(start)
             if remaining <= 0:
                 break
-            try:
-                if self.secondary is None:
-                    self.secondary = PixReader(directory)
-                sample = clean_crop(crop)
-                if attempt:
-                    sample = scaled(deskew(sample))
-                    if sample.size == crop.size:
-                        break
-                result = self.secondary(sample, start + min(8, remaining))
-            except Exception:
-                self.secondary = False
-                return ""
-            finally:
-                end = time.monotonic()
-                if self.window != 120:
-                    self.retries.append((end, end - start))
+            sample = clean_crop(crop)
+            if attempt:
+                sample = scaled(deskew(sample))
+                if sample.size == crop.size:
+                    break
+            result = self.pix_pass(sample, min(8, remaining))
+            end = time.monotonic()
+            if self.window != 120:
+                self.retries.append((end, end - start))
             if not result:
                 break
             readings.append(result)
@@ -409,6 +510,28 @@ class Reader:
         if not discover and not expected:
             return ""
         readings = []
+        quality = discover and self.window == 120
+        if quality:
+            cuts = separators(crop)
+            if (cuts and self.secondary is not False
+                    and (self.secondary is not None or (ROOT.parent / "pix").is_dir())):
+                accepted = self.segmented(crop, hint, cuts)
+                if accepted or cuts[0][2] == " и ":
+                    return accepted
+            clean = clean_crop(crop)
+            seconds = 16 if crop.width >= 3 * crop.height else 8
+            first = self.pix_pass(clean, seconds)
+            if first:
+                readings.append(first)
+                alternate = scaled(deskew(clean))
+                if alternate.size != clean.size:
+                    second = self.pix_pass(alternate, seconds)
+                    if second:
+                        readings.append(second)
+                        accepted = consensus(readings, hint, crop)
+                        if accepted:
+                            return accepted
+        pix_count = len(readings)
         if self.math is None:
             from rapid_latex_ocr import LaTeXOCR
             files = [ROOT / f for f in ("image_resizer.onnx", "encoder.onnx", "decoder.onnx", "tokenizer.json")]
@@ -422,8 +545,8 @@ class Reader:
         else:
             base = scaled(crop)
             samples = (base.point(lambda v: 255 if v > t else 0) for t in (145, 165))
-        for sample in samples:
-            extra = len(readings) >= 2
+        for index, sample in enumerate(samples):
+            extra = index >= 2
             start = time.monotonic()
             if extra and not self.retry_available(start):
                 break
@@ -436,7 +559,20 @@ class Reader:
                     self.retries.append((end, end - start))
             if discover:
                 readings.append(pred)
-                if len(readings) == 2:
+                if quality:
+                    # If text OCR missed all digits, require both engines and
+                    # both Pix views for a single decimal assignment. Never
+                    # override even one contradictory digit or operator.
+                    if pix_count == 2 and not re.search(r"[0-9+−-]", hint) and hint.count("=") <= 1:
+                        value = expression(pred, hint)
+                        if (re.fullmatch(r"[a-zA-Z]̂?[₀-₉]?=\d+[.,]\d+[.,]?", value)
+                                and all(normalize(expression(v, hint)) == normalize(value)
+                                        for v in readings[:2])):
+                            return expression(readings[0], hint)
+                    accepted = consensus(readings, hint, crop)
+                    if accepted:
+                        return accepted
+                elif len(readings) == 2:
                     accepted = consensus(readings, hint, crop) or self.second_opinion(crop, hint, readings)
                     if accepted:
                         return accepted

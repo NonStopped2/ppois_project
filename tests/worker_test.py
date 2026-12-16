@@ -14,6 +14,59 @@ worker = runpy.run_path(str(script))
 
 
 class WorkerTests(unittest.TestCase):
+    def test_quality_runs_pix_first_and_limits_complex_pass(self):
+        reader = worker["Reader"]()
+        reader.window = 120
+        reader.math = Mock(side_effect=AssertionError("unexpected Rapid pass"))
+        reader.pix_pass = Mock(return_value=r"\frac{x}{y}")
+        self.assertEqual(reader.formula(Image.new("L", (200, 40)), "", True), "⟦x∕y⟧")
+        self.assertEqual([c.args[1] for c in reader.pix_pass.call_args_list], [16, 16])
+
+    def test_quality_ambiguous_decimal_needs_both_engines(self):
+        reader = worker["Reader"]()
+        reader.window = 120
+        reader.secondary = Mock(return_value="t=2.53")
+        reader.math = Mock(return_value=("t=2,53", 0))
+        crop = Image.new("L", (140, 50))
+        self.assertEqual(reader.formula(crop, "?", True), "t=2.53")
+        self.assertFalse(reader.formula(crop, "t=2.58", True))
+        reader.math.return_value = ("t=2,58", 0)
+        self.assertFalse(reader.formula(crop, "?", True))
+
+    def test_split_only_isolated_equals_with_fraction(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (700, 100), 255)
+        draw = ImageDraw.Draw(sample)
+        draw.rectangle((50, 50, 285, 53), fill=0)
+        draw.rectangle((335, 45, 360, 47), fill=0)
+        draw.rectangle((335, 52, 360, 54), fill=0)
+        draw.rectangle((471, 42, 482, 60), fill=0)
+        cuts = worker["separators"](sample)
+        self.assertEqual(cuts, [(335, 361, "=")])
+        reader = worker["Reader"]()
+        reader.pix_pass = Mock(side_effect=[r"\frac{x}{y}"]*2 + ["z"]*2)
+        self.assertEqual(reader.segmented(sample, "", cuts), "⟦x∕y⟧=z")
+        reader.pix_pass = Mock(side_effect=[r"\frac{x}{y}"]*2 + ["z", "w"])
+        self.assertFalse(reader.segmented(sample, "", cuts))
+        draw.line((345, 39, 345, 61), fill=0, width=3)
+        self.assertFalse(worker["separators"](sample))
+
+    def test_cyrillic_join_requires_stems_and_two_conditions(self):
+        from PIL import ImageDraw
+        crop = Image.new("L", (300, 60), 255)
+        draw = ImageDraw.Draw(crop)
+        for x in (140, 156):
+            draw.rectangle((x, 20, x+4, 40), fill=0)
+        self.assertFalse(worker["separators"](crop))
+        draw.line((142, 39, 158, 21), fill=0, width=4)
+        cuts = worker["separators"](crop)
+        self.assertEqual(cuts, [(140, 161, " и ")])
+        reader = worker["Reader"]()
+        reader.pix_pass = Mock(side_effect=[r"u\ne 0"]*2 + [r"\hat{u}\ne 0"]*2)
+        self.assertEqual(reader.segmented(crop, "", cuts), "u≠0 и û≠0")
+        reader.pix_pass = Mock(return_value="x+y")
+        self.assertFalse(reader.segmented(crop, "", cuts))
+
     def test_strict_math(self):
         canon = worker["canonical"]
         self.assertEqual(canon(r"a\times 15^{p}"), "a×15^{p}")
@@ -153,6 +206,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_second_model_on_disagreement(self):
         reader = worker["Reader"]()
+        reader.window, reader.extra_limit = 60, 22.5
         reader.math = Mock(side_effect=[("x=3", 0), ("x=5", 0)])
         reader.secondary = Mock(return_value="x=3")
         self.assertEqual(reader.formula(Image.new("L", (120, 35)), "x=3", True), "x=3")

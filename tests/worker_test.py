@@ -26,6 +26,16 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(parse(r"\hat{x}=a_na_{n-1}\ldots a_0,a_{-1}a_{-2}\ldots"), "x̂=aₙaₙ₋₁…a₀,a₋₁a₋₂…")
         self.assertFalse(parse(r"a_{n-}=1"))
 
+    def test_font_switches_and_ellipsis_remain_closed(self):
+        parse = worker["expression"]
+        self.assertEqual(parse(r"\mathrm { x } > 0"), "x>0")
+        self.assertEqual(parse(r"\mathsf{a}^2+\mathsf{b}^2=\mathsf{c}^2"), "a²+b²=c²")
+        self.assertEqual(parse(r"\Delta\mathrm{x}"), "Δx")
+        self.assertEqual(parse(r"a_{n-1} \dots a_0"), "aₙ₋₁…a₀")
+        for value in (r"\dotsx", r"\ldotsx", r"\mathrm{xy}", r"\mathrm{1}",
+                      r"\mathsf{n p w}", r"\mathrm{\unknown{x}}", r"\input{a}"):
+            self.assertFalse(parse(value), value)
+
     def test_quality_runs_pix_first_and_limits_complex_pass(self):
         reader = worker["Reader"]()
         reader.window = 120

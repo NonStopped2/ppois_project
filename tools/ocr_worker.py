@@ -52,7 +52,11 @@ def expression(value, context=""):
     """Parse only supported TeX structures. Return safe Unicode or abstain."""
     if not value or len(value) > 1024 or any(c in value for c in "⟦⟧∕①②③"):
         return ""
-    value = value.replace(r"\%", "%").replace(r"\ldots", "…").replace(r"\cdots", "…")
+    value = value.replace(r"\%", "%")
+    value = re.sub(r"\\(?:dots|ldots|cdots)(?![A-Za-z])", "…", value)
+    # Accept a font switch on one variable, never a word, command or group.
+    # Preserve a token boundary so a preceding command cannot absorb the letter.
+    value = re.sub(r"\\(?:mathrm|mathsf)\s*\{\s*([A-Za-z])\s*\}", r" \1 ", value)
     connectors = {"или":"①", "при":"②", "и":"③"}
     value = re.sub(r"\\text\{\s*(или|при|и)\s*\}|(?<=\s)(или|при|и)(?=\s)",
                    lambda m: connectors[m[1] or m[2]], value)

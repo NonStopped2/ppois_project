@@ -179,8 +179,28 @@ class PageWriter {
                                                nullptr);
     }
 
-    void startSlide(std::size_t number) {
-        if (!notes_ || !page_ || y_ + 166 > bottom) {
+    void startSlide(std::size_t number, const std::vector<OcrBlock>& blocks) {
+        double reserve = 166;
+        if (notes_ && page_ && std::any_of(blocks.begin(), blocks.end(), [](const auto& b) {
+                return b.kind == BlockKind::DisplayMath;
+            })) {
+            // Reserve room for the slide label, introductory text and displays
+            // together. The normal line wrapping still handles long slides.
+            double estimate = 42;
+            for (const auto& b : blocks) {
+                if (b.kind == BlockKind::DisplayMath) {
+                    estimate += b.drawing.empty() ? 62 : 82;
+                } else {
+                    const bool heading = b.kind == BlockKind::Heading;
+                    prepare(blockText(b), heading ? titleSize : bodySize, heading);
+                    int h = 0;
+                    pango_layout_get_size(layout_.get(), nullptr, &h);
+                    estimate += double(h) / PANGO_SCALE + 5 * pango_layout_get_line_count(layout_.get()) + 6;
+                }
+            }
+            reserve = std::clamp(estimate, reserve, (bottom - 75) * .75);
+        }
+        if (!notes_ || !page_ || y_ + reserve > bottom) {
             newPage();
         } else {
             y_ += 19;
@@ -575,7 +595,7 @@ void TextPdfBackend::write(const Document& document, const std::filesystem::path
     for (const auto& slide : document.slides()) {
         auto lastTitle = std::exchange(previousTitle, {});
         auto result = ocr_.recognize(slide.imagePath());
-        writer.startSlide(++number);
+        writer.startSlide(++number, result.blocks);
         if (result.text.find_first_not_of(" \t\r\n\f") == std::string::npos) {
             writer.paragraph("[Текст на слайде не распознан]");
             continue;

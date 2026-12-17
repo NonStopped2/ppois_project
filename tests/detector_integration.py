@@ -69,6 +69,17 @@ def main(binary, font):
         rows = WORKER.replace("450 40", "450 130").replace("или", "при")
         text = run("both", "1", rows)
         assert text.count("x=7приx=7") == 2, text
+        # Multiple short slides must not leave the second condition on
+        # a page without its label and the first row.
+        pdf = home / "multipage.pdf"
+        env = dict(os.environ, LECTURE2PDF_OCR_HOME=tmp, LECTURE2PDF_MFD="1")
+        subprocess.run([binary, "--notes", pdf, *([source] * 5)], env=env, check=True, timeout=60)
+        pages = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True).split("\f")
+        assert sum(page.count("СЛАЙД") for page in pages) == 5
+        for page in pages:
+            compact = "".join(page.split())
+            assert compact.count("x=7приx=7") == 2 * compact.count("СЛАЙД"), page
+
         rows = rows.replace("if partial and calls > 1:", "if calls == 4:")
         text = run("stacked", "1", rows)
         assert text.count("при") == 1 and text.count("x=7") == 2, text

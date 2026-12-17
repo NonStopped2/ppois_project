@@ -36,6 +36,34 @@ class WorkerTests(unittest.TestCase):
                       r"\mathsf{n p w}", r"\mathrm{\unknown{x}}", r"\input{a}"):
             self.assertFalse(parse(value), value)
 
+    def test_incremental_decoder_resets_at_each_crop(self):
+        import numpy as np
+        model = worker["PixReader"].__new__(worker["PixReader"])
+        model.encoder = Mock()
+        model.encoder.run.return_value = [np.zeros((1, 3, 384), np.float32)]
+        model.context = Mock()
+        model.context.get_outputs.return_value = []
+        model.context.run.return_value = []
+        model.tokenizer = Mock()
+        model.tokenizer.decode.return_value = "x"
+        model.decoder = Mock()
+        steps = []
+
+        def step(_, feed):
+            position = int(feed["position"][0, 0])
+            steps.append((position, int(feed["input_ids"][0, 0]), feed["past_0"].shape[1]))
+            scores = np.zeros((1, 1, 4))
+            scores[0, 0, 3 if position == 2 else 2] = 1
+            return [scores] + [np.zeros((8, 1, 32))] * 12
+
+        model.decoder.run.side_effect = step
+        for _ in range(2):
+            self.assertEqual(model(Image.new("L", (60, 30)), float("inf")), "x")
+        self.assertEqual(steps, [(2, 1, 0), (3, 3, 1)] * 2)
+        self.assertEqual(model.context.run.call_count, 2)
+        self.assertFalse(model(Image.new("L", (60, 30)), 0))
+        self.assertEqual(model.context.run.call_count, 2)
+
     def test_quality_runs_pix_first_and_limits_complex_pass(self):
         reader = worker["Reader"]()
         reader.window = 120

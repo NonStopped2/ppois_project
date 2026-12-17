@@ -478,7 +478,16 @@ class PixReader:
             return ort.InferenceSession(str(path / name), opts, providers=["CPUExecutionProvider"])
 
         self.encoder = session("encoder_model.onnx")
-        self.decoder = session("decoder_model.onnx")
+        # Opt-in only. A partial export always falls back to the original decoder.
+        self.context = None
+        if all((path / "cache" / name).is_file() for name in ("context.onnx", "step.onnx")):
+            try:
+                self.decoder = session("cache/step.onnx")
+                self.context = session("cache/context.onnx")
+            except Exception:
+                self.context = None
+        if self.context is None:
+            self.decoder = session("decoder_model.onnx")
         self.tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
 
     def __call__(self, image, deadline):
@@ -486,11 +495,25 @@ class PixReader:
         tensor = np.asarray(image, np.float32).transpose(2, 0, 1) / 127.5 - 1
         states = self.encoder.run(None, {"pixel_values": tensor[None]})[0]
         ids = [1]
-        for _ in range(256):
+        if self.context is not None:
             if time.monotonic() >= deadline:
-                break
-            logits = self.decoder.run(["logits"], {"input_ids": np.asarray([ids], np.int64),
-                                                    "encoder_hidden_states": states})[0]
+                return ""
+            # Both caches are local to this specific image and discarded on return.
+            projected = self.context.run(None, {"encoder_hidden_states": states})
+            feed = {v.name: x for v, x in zip(self.context.get_outputs(), projected)}
+            past = [np.empty((8, 0, 32), np.float32)] * 12
+        for position in range(256):
+            if time.monotonic() >= deadline:
+                return ""
+            if self.context is None:
+                logits = self.decoder.run(["logits"], {"input_ids": np.asarray([ids], np.int64),
+                                                        "encoder_hidden_states": states})[0]
+            else:
+                feed["input_ids"] = np.array([[ids[-1]]], dtype=np.int64)
+                feed["position"] = np.array([[position + 2]], dtype=np.int64)
+                for index, value in enumerate(past):
+                    feed[f"past_{index}"] = value
+                logits, *past = self.decoder.run(None, feed)
             token = int(logits[0, -1].argmax())
             if token == 2:
                 return self.tokenizer.decode(ids)

@@ -249,7 +249,97 @@ def terminal_fraction(value, other, crop):
                    for x,y,width,height,_ in stats)
 
 
-def validate(value, context, votes, crop, *, independent=False, fraction_checked=False):
+def verified_symbols(value, context, crop, independent):
+    """Match isolated literals to ink when OCR also read variables as digits."""
+    if crop is None or crop.height < 24 or not re.fullmatch(
+            r"[A-Za-zα-ωΔ̂01=<>≤≥±+−·()]+[.,]?", value):
+        return False
+    # A missing zero in a simple comparison needs both decoders. Do not
+    # override a different number, a sign or a contradictory inequality.
+    condition = re.fullmatch(r"[a-zA-Z]̂?([<>])0[.,]?", value)
+    if condition:
+        opposite = ">" if condition[1] == "<" else "<"
+        if not independent or re.search(r"[0-9+−=≤≥-]", context) or opposite in context:
+            return False
+    else:
+        # Match every integer immediately inside parentheses, in order.
+        # Require both renderings of each sign to agree with the pixels.
+        anchors = re.findall(r"\(1([+−±])", value)
+        if not anchors or len(anchors) != len(re.findall(r"[01]", value)):
+            return False
+        hints = re.findall(r"\(\s*(\d+)\s*([+−±-]?)", context.replace("-", "−"))
+        if len(hints) != len(anchors) or any(
+                n != "1" or (op != sign and not (sign == "±" and not op and independent))
+                for (n, op), sign in zip(hints, anchors)):
+            return False
+        if not independent and (len(anchors) < 2 or not re.search("[≤≥<>]", value)
+                                or not re.search("[<>≤≥]", context)):
+            return False
+        if ("<" in context and not re.search("[<≤]", value)) or (
+                ">" in context and not re.search("[>≥]", value)):
+            return False
+    mask = cv2.threshold(np.asarray(crop.convert("L")), 0, 1,
+                         cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    # Group vertically stacked strokes (hats, relations) by x overlap.
+    # Touching symbols, clipping or unaccounted marks veto the override.
+    spans = []
+    for x, y, w, h, area in sorted(cv2.connectedComponentsWithStats(mask)[2][1:].tolist()):
+        if min(x, y, crop.width-x-w, crop.height-y-h) <= 0 or area < 3:
+            return False
+        if spans and x < spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], x+w)
+        else:
+            spans.append([x, x+w])
+    symbols = value.replace("̂", "")
+    if len(spans) != len(symbols):
+        return False
+    if not condition and not independent:
+        # Without the other engine, require repeated symbolic operands
+        # of matching shape. Different digits cannot serve as two copies.
+        terms = list(re.finditer(r"\(1[+−±]([A-Za-zα-ωΔ])\)", symbols))
+        if len(terms) != len(anchors) or len({t[1] for t in terms}) != 1:
+            return False
+        operands = []
+        for term in terms:
+            a, b = spans[term.start(1)]
+            patch = mask[:, a:b]
+            _, y, w, h = cv2.boundingRect(patch)
+            operands.append(cv2.resize(patch[y:y+h], (24, 32), interpolation=cv2.INTER_NEAREST))
+        if any(np.mean(p != operands[0]) > .12 for p in operands[1:]):
+            return False
+    for char, (left, right) in zip(symbols, spans):
+        if char not in "01+−±<>":
+            continue
+        band = mask[:, left:right]
+        _, y, w, h = cv2.boundingRect(band)
+        ink = band[y:y+h]
+        if char in "01" and (h < 16 or h < .4*crop.height or not .25*h < w < .8*h):
+            return False
+        if char == "1":
+            if ink.mean(0).max() < .9 or ink[-h//5:].mean(1).max() < .7:
+                return False
+        if char == "0":
+            contours, _ = cv2.findContours(ink, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+            if len(contours) != 2 or min(map(cv2.contourArea, contours)) < .22*w*h:
+                return False
+        if char in "<>":
+            if h < 12 or not .65*h < w < 1.4*h:
+                return False
+            mid = np.where(ink[h*2//5:h*3//5])[1]
+            if not len(mid) or (mid.mean() < w/2) != (char == "<"):
+                return False
+        if char == "−" and (w < 4*h or ink.mean() < .65):
+            return False
+        if char in "+±":
+            if h < 12 or not .7*h < w < 1.4*h or ink.mean(0).max() < .75:
+                return False
+            rows = ink.mean(1)
+            if rows[h//4:3*h//4].max() < .7 or (rows[4*h//5:].max() > .65) != (char == "±"):
+                return False
+    return True
+
+
+def validate(value, context, votes, crop, *, independent=False, fraction_checked=False, paired=False):
     if not value or re.search(r"[0-9][a-zA-Z]{2}", value):
         return ""
     if (value.startswith(("×", "·", "/")) or context.count("=") > value.count("=")
@@ -291,7 +381,8 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
         return ""
     elif re.search("[0-9]", value):
         digits = re.findall("[0-9]+", value)
-        if digits != re.findall("[0-9]+", context) and not fraction_checked:
+        if digits != re.findall("[0-9]+", context) and not fraction_checked and not (
+                paired and verified_symbols(value, context, crop, independent)):
             # In noisy absolute values OCR can turn variables into digits.
             # Only trust repeated integer terms anchored by the same
             # following operator. Never drop a conflicting literal.
@@ -325,15 +416,15 @@ def consensus(readings, context, crop=None, *, pix_count=0):
     winner = max(groups.values(), key=len)
     if len(winner) < 2 or sum(len(g) == len(winner) for g in groups.values()) > 1:
         return ""
-    paired = (pix_count == 2 and len(readings) > 2 and
+    paired = (pix_count == 2 and len(readings) >= 2 and
               all(normalize(expression(v, context)) == normalize(winner[0])
                   for v in readings[:2]))
-    other = expression(readings[-1], context) if paired else ""
+    other = expression(readings[-1], context) if paired and len(readings) > 2 else ""
     independent = paired and normalize(other) == normalize(winner[0])
-    checked = (paired and not context.strip() and re.search("[0-9]", winner[0])
+    checked = (paired and len(readings) > 2 and not context.strip() and re.search("[0-9]", winner[0])
                and terminal_fraction(winner[0], other, crop))
     return validate(winner[0], context, len(winner), crop,
-                    independent=independent, fraction_checked=checked)
+                    independent=independent, fraction_checked=checked, paired=paired)
 
 
 def checked_reading(first, second, context):
@@ -688,7 +779,7 @@ class Reader:
                     second = self.pix_pass(alternate, seconds, retry_deadline)
                     if second:
                         readings.append(second)
-                        accepted = consensus(readings, hint, crop)
+                        accepted = consensus(readings, hint, crop, pix_count=2)
                         if accepted:
                             return accepted
         if retry_deadline is not None and time.monotonic() >= retry_deadline:

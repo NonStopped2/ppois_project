@@ -142,6 +142,54 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(vote([r"2.5\cdot0.0=0.0"]*3, "2.6 · 0.0 = 0.0", pix_count=2))
         self.assertFalse(vote([r"2.5\cdot2.0=6.0"]*3, "3.5 · 2.0 = 6.0", pix_count=2))
 
+    def test_comparison_needs_zero_ink_direction_and_independent_vote(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (114, 60), 255)
+        draw = ImageDraw.Draw(sample)
+        draw.rectangle((8, 12, 21, 43), fill=0)
+        draw.line([(60, 10), (32, 30), (60, 50)], fill=0, width=4)
+        draw.ellipse((75, 9, 97, 50), outline=0, width=4)
+
+        def vote(value="u<0", hint="?", count=3):
+            return worker["consensus"]([value]*count, hint, sample, pix_count=2)
+
+        self.assertEqual(vote(), "u<0")
+        self.assertFalse(vote(count=2))
+        self.assertFalse(vote("u>0"))
+        for hint in ("u<8", "u>?", "u=O", "u<-O"):
+            self.assertFalse(vote(hint=hint))
+        draw.rectangle((78, 13, 94, 47), fill=0)
+        self.assertFalse(vote())
+
+    def test_repeated_symbolic_terms_use_all_strokes_and_anchored_digits(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (360, 60), 255)
+        draw = ImageDraw.Draw(sample)
+        text = "(1+b)<(1-b)"
+        for i, symbol in enumerate(text):
+            x = 7 + i*31
+            if symbol == "1":
+                draw.line((x+8, 8, x+8, 50), fill=0, width=4)
+                draw.line((x, 50, x+16, 50), fill=0, width=4)
+            elif symbol in "+-":
+                draw.line((x, 30, x+24, 30), fill=0, width=3)
+                if symbol == "+":
+                    draw.line((x+12, 17, x+12, 43), fill=0, width=3)
+            elif symbol == "<":
+                draw.line([(x+20, 17), (x, 30), (x+20, 43)], fill=0, width=3)
+            else:
+                draw.ellipse((x, 10, x+17, 47), outline=0, width=4)
+
+        def vote(hint, crop=sample):
+            return worker["consensus"]([text]*2, hint, crop, pix_count=2)
+
+        self.assertEqual(vote("(1+8)<(1-6)"), "(1+b)<(1−b)")
+        for hint in ("(2+8)<(1-6)", "(1-8)<(1-6)", "(1+8)>(1-6)", "(1+8)<(1-6.5)"):
+            self.assertFalse(vote(hint))
+        self.assertFalse(vote("(1+8)<(1-6)", sample.crop((10, 0, 360, 60))))
+        draw.rectangle((346, 8, 351, 12), fill=0)
+        self.assertFalse(vote("(1+8)<(1-6)"))
+
     def test_symbolic_noise_needs_anchored_integer_terms(self):
         vote = worker["consensus"]
         raw = r"|2+\hat{u}|\geq|2-\hat{u}|=|2-\hat{v}|"

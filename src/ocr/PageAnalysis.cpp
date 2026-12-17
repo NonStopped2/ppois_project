@@ -575,6 +575,55 @@ void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, Fo
     prune(out.blocks);
 }
 
+// Confirm a terminal colon against the two isolated ink components.
+// Preserve ambiguous punctuation and all numeric separators.
+void checkTerminalDots(OcrResult& out, const cv::Mat& gray) {
+    for (auto& line : out.blocks) {
+        if (line.light || line.kind != BlockKind::Body || line.words.empty())
+            continue;
+        auto& last = line.words.back();
+        if (last.text.empty() || !last.exponent.empty() || !last.suffix.empty())
+            continue;
+        bool colon = last.kind == WordKind::Text && last.confidence < 80 && last.text.back() == ':' &&
+                     last.text.size() > 5 && last.text.find_first_of("0123456789") == std::string::npos;
+        bool formula = last.kind == WordKind::Formula && last.reason == "formula OCR agreement" &&
+                       last.text.find_first_of(".,:;") == std::string::npos;
+        auto b = box(last);
+        if ((!colon && !formula) || b.height < 24 || b.width < b.height)
+            continue;
+        auto roi = pad(b, std::clamp(b.height / 8, 4, 12), gray.size());
+        cv::Mat ink, labels, stats, centers;
+        cv::threshold(gray(roi), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+        int n = cv::connectedComponentsWithStats(ink, labels, stats, centers);
+        std::vector<cv::Rect> dots;
+        int right = 0;
+        for (int i = 1; i < n; ++i) {
+            cv::Rect r(stats.at<int>(i, 0), stats.at<int>(i, 1),
+                       stats.at<int>(i, 2), stats.at<int>(i, 3));
+            r += roi.tl();
+            if (r.x >= b.br().x - .27 * b.height && r.x < b.br().x &&
+                r.height >= .055 * b.height && r.height <= .25 * b.height &&
+                r.width >= .7 * r.height && r.width <= 1.35 * r.height &&
+                stats.at<int>(i, cv::CC_STAT_AREA) >= .5 * r.area())
+                dots.push_back(r);
+            else
+                right = std::max(right, r.br().x);
+        }
+        if (dots.empty() || dots.front().x - right < .045 * b.height)
+            continue;
+        if (colon && dots.size() == 1 && dots[0].br().y >= b.br().y - .12 * b.height) {
+            last.text.back() = '.';
+            out.decisions.push_back("one terminal dot confirmed");
+        } else if (formula && dots.size() == 2 && std::abs(dots[0].x - dots[1].x) <= 2 &&
+                   std::abs(dots[0].height - dots[1].height) <= 2 &&
+                   std::abs(dots[0].y - dots[1].y) > .20 * b.height &&
+                   std::abs(dots[0].y - dots[1].y) < .68 * b.height) {
+            last.suffix = ":";
+            out.decisions.push_back("terminal colon confirmed");
+        }
+    }
+}
+
 // A projected mouse pointer has an outlined diagonal, a hollow centre
 // and a short stem below the arrow. A low-confidence letter alone is not evidence.
 bool pointerShape(const cv::Mat& gray, const OcrWord& word) {
@@ -1024,6 +1073,8 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
         checkText(out, gray, *models);
     if (models)
         out.decisions.push_back("math worker replies: " + std::to_string(models->mathReplies()));
+    if (page.perspectiveCorrected)
+        checkTerminalDots(out, gray);
     orderBlocks(out.blocks, out.imageWidth);
     out.text.clear();
     for (auto& l : out.blocks) {

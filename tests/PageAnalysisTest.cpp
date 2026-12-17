@@ -29,6 +29,25 @@ OcrResult analyze(std::vector<OcrBlock> blocks,
     return out;
 }
 
+TEST(PageAnalysis, DistinguishesTerminalDotsFromAColonAndKeepsNumericText) {
+    cv::Mat im(700, 1400, CV_8UC3, cv::Scalar::all(235));
+    OcrBlock line{{word("See", 120, 300), word("section:", 220, 300, 160, 65)}};
+    cv::rectangle(im, {225, 300, 138, 32}, cv::Scalar::all(45), cv::FILLED);
+    cv::rectangle(im, {375, 327, 5, 5}, cv::Scalar::all(45), cv::FILLED);
+    EXPECT_EQ(analyze({line}, im, true).text, "See section.\n");
+    EXPECT_EQ(analyze({{{line.words.back()}}}, im, true).text, "section.\n");
+    line.words.back().text = "12:45:";
+    EXPECT_EQ(analyze({line}, im, true).text, "See 12:45:\n");
+    cv::rectangle(im, {375, 311, 5, 5}, cv::Scalar::all(45), cv::FILLED);
+    auto& end = line.words.back();
+    end.text = "section:";
+    EXPECT_EQ(analyze({line}, im, true).text, "See section:\n");
+    end.text = "z";
+    end.kind = WordKind::Formula;
+    end.reason = "formula OCR agreement";
+    EXPECT_EQ(analyze({line}, im, true).text, "See z:\n");
+}
+
 TEST(PageAnalysis, ProjectedCursorRequiresMatchingPixels) {
     cv::Mat im(1000, 1400, CV_8UC3, cv::Scalar::all(255));
     cv::Mat pointer(12, 10, CV_8UC3, cv::Scalar::all(255));

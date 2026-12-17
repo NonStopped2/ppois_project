@@ -12,9 +12,23 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import recognizer_benchmark as benchmark
+from full_photo_benchmark import match_fragments, norm
 
 
 class RecognitionTest(unittest.TestCase):
+    def test_decimal_precision_and_duplicate_queries(self):
+        queries = ["8,2", "8,20", "8,200", "8,200", "8.20", ""]
+        target = norm("18,20 + 8,200 + 8.200")
+        self.assertEqual(match_fragments(queries, target, set()),
+                         [False, False, True, False, False, False])
+
+    def test_full_expression_precedes_its_own_substring(self):
+        used = set()
+        target = norm("f(x) = y, f(x)")
+        self.assertEqual(match_fragments(["f(x)", "f(x)=y"], target, used), [True, True])
+        self.assertEqual(match_fragments(["f(x)"], target, used), [False])
+        self.assertEqual(match_fragments(["f(x)", "f(x)=y"], "f(x)=y", set()), [False, True])
+
     def test_scoring_preserves_indices_and_decimal_separator(self):
         self.assertEqual(benchmark.classify(r"a_{i}.", "aᵢ"), "exact")
         self.assertEqual(benchmark.classify(r"a_{i},", "aₙ"), "different")

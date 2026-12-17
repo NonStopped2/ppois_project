@@ -30,6 +30,27 @@ def split_notes(text):
             for i, label in enumerate(labels)}
 
 
+def match_fragments(queries, target, consumed):
+    """Match normalized fragments once, preferring complete expressions."""
+    normalized = [norm(q) for q in queries]
+    matches = [False] * len(queries)
+    for i in sorted(range(len(queries)), key=lambda j: len(normalized[j]), reverse=True):
+        query = normalized[i]
+        if not query:
+            continue
+        pattern = re.escape(query)
+        # A rounded value with trailing zeroes has different precision.
+        # Do not let a shorter decimal claim part of a longer one.
+        if re.fullmatch(r"[0-9]+[.,][0-9]+", query):
+            pattern = r"(?<![0-9])" + pattern + r"(?![0-9])"
+        for m in re.finditer(pattern, target):
+            if all(m.end() <= a or m.start() >= b for a, b in consumed):
+                consumed.add(m.span())
+                matches[i] = True
+                break
+    return matches
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -67,23 +88,11 @@ def main():
                     consumed.clear()
                 target = norm(raw)
                 entry = {"page": index, "words": score_words(page.get("words", ""), raw)}
-                for key in ("heading", "prose", "formulas"):
-                    queries = page.get(key, [])
-                    entry[key] = []
-                    for query in queries:
-                        q = norm(query)
-                        if key != "formulas":
-                            entry[key].append(bool(q) and q in target)
-                            continue
-                        # Count each concrete text-layer occurrence at most once.
-                        hit = next((m.span() for m in re.finditer(re.escape(q), target)
-                                    if all(m.end() <= a or m.start() >= b for a, b in consumed)), None) if q else None
-                        entry[key].append(hit is not None)
-                        if hit is not None:
-                            consumed.add(hit)
-                    if key == "formulas":
-                        formulas += sum(entry[key])
-                        total += len(queries)
+                for key in ("heading", "prose"):
+                    entry[key] = [bool(q) and q in target for q in map(norm, page.get(key, []))]
+                entry["formulas"] = match_fragments(page.get("formulas", []), target, consumed)
+                formulas += sum(entry["formulas"])
+                total += len(entry["formulas"])
                 anchor = page.get("anchor")
                 if anchor:
                     hit = text.find(norm(anchor), offset)

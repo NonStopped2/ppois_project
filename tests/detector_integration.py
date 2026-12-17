@@ -56,20 +56,25 @@ def main(binary, font):
         assert result.count("x=7") == 2 and "x=7илиx=7" in result, result
         partial = WORKER.replace("partial = False", "partial = True")
         text = run("partial", "1", partial)
-        assert text.count("x=7") == 1 and "или" in text, text
+        assert "x=7" not in text and "или" not in text, text
         images = subprocess.check_output(["pdfimages", "-list", home / "partial.pdf"], text=True)
-        assert len(images.splitlines()) > 2, images
+        assert len(images.splitlines()) == 3, images
+        assert int(images.splitlines()[2].split()[3]) >= 800, images
 
         # A pair of rows in a single detector box, with one unreadable half.
         draw = ImageDraw.Draw(slide)
         for y in (425, 542):
             draw.rectangle((246, y, 270, y + 62), fill="black")
         slide.save(source)
-        rows = partial.replace("450 40", "450 130")
+        rows = WORKER.replace("450 40", "450 130").replace("или", "при")
+        text = run("both", "1", rows)
+        assert text.count("x=7приx=7") == 2, text
+        rows = rows.replace("if partial and calls > 1:", "if calls == 4:")
         text = run("stacked", "1", rows)
-        assert text.count("или") == 2 and text.count("x=7") == 1, text
+        assert text.count("при") == 1 and text.count("x=7") == 2, text
         images = subprocess.check_output(["pdfimages", "-list", home / "stacked.pdf"], text=True)
-        assert len(images.splitlines()) >= 5, images
+        assert len(images.splitlines()) == 3, images
+        assert int(images.splitlines()[2].split()[3]) >= 800, images
 
 
 if __name__ == "__main__":

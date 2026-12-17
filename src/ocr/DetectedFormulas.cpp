@@ -57,7 +57,19 @@ void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, con
             cv::imencode(".png", gray(expand(r, 3, 3, gray.size())), word.crop);
         return word;
     };
-    auto split = [&](cv::Rect r, bool pairedRows = false) -> std::vector<OcrWord> {
+    // A condition belongs to its expression. If either side is uncertain,
+    // retain the original row, including the connector and punctuation.
+    auto completeRow = [&](std::vector<OcrWord> words) {
+        if (words.size() != 3 || (words.front().kind == WordKind::Formula &&
+                                  words.back().kind == WordKind::Formula))
+            return words;
+        auto r = box(words.front()) | box(words.back());
+        OcrWord original{"[?]", bounds(r), 0, WordKind::Review, {}, {}, {}, "condition review"};
+        cv::imencode(".png", gray(expand(r, 3, 3, gray.size())), original.crop);
+        out.decisions.push_back("MFD: complete conditional row retained");
+        return std::vector<OcrWord>{std::move(original)};
+    };
+    auto split = [&](cv::Rect r) -> std::vector<OcrWord> {
         if (r.height < 20 || r.width < 5 * r.height || !models.enabled())
             return {};
         std::istringstream parts(models.read('S', gray(r), ""));
@@ -68,8 +80,6 @@ void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, con
             return {};
         auto a = read({r.x, r.y, left, r.height}, {});
         auto b = read({r.x + right, r.y, r.width - right, r.height}, {});
-        if (!pairedRows && a.kind != WordKind::Formula && b.kind != WordKind::Formula)
-            return {};
         return {a, {link, bounds({r.x + left, r.y, right - left, r.height}), 95}, b};
     };
     // Two aligned conditions can arrive as one box. A fraction also has
@@ -94,25 +104,23 @@ void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, con
         if (rows.size() != 2 || rows[0].height < .2 * r.height || rows[1].height < .2 * r.height ||
             rows[1].y - rows[0].br().y < .08 * r.height)
             return {};
-        auto first = split(rows[0], true);
+        auto first = split(rows[0]);
         if (first.empty())
             return {};
-        auto second = split(rows[1], true);
+        auto second = split(rows[1]);
         if (second.empty() || first[1].text != second[1].text ||
             std::abs(first[1].bounds.x - second[1].bounds.x) > .05 * r.width)
             return {};
-        if (first[0].kind == WordKind::Review && first[2].kind == WordKind::Review &&
-            second[0].kind == WordKind::Review && second[2].kind == WordKind::Review)
-            return {};
         out.decisions.push_back("MFD: two paired rows");
-        return {{std::move(first), BlockKind::DisplayMath}, {std::move(second), BlockKind::DisplayMath}};
+        return {{completeRow(std::move(first)), BlockKind::DisplayMath},
+                {completeRow(std::move(second)), BlockKind::DisplayMath}};
     };
     for (auto& line : out.blocks) {
         if (line.words.size() == 1 && line.words.front().kind == WordKind::Review &&
             line.words.front().suffix.empty()) {
             auto pair = split(box(line.words.front()) & cv::Rect({}, gray.size()));
             if (!pair.empty())
-                line.words = std::move(pair);
+                line.words = completeRow(std::move(pair));
         }
     }
     for (auto r : proposals) {
@@ -161,7 +169,7 @@ void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, con
                 continue;
             }
         }
-        auto words = split(r);
+        auto words = completeRow(split(r));
         if (words.empty()) {
             auto word = read(r, hint);
             if (word.kind == WordKind::Review && target)

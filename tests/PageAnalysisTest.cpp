@@ -340,7 +340,14 @@ TEST(PageAnalysis, FindsMathEvenWithNoOcrWordsAndRestoresScale) {
     ASSERT_EQ(api.Init(nullptr, "eng"), 0);
     // Exhaust the retry budget so only connected components can supply words.
     r.retries = 12;
-    analyzePage(r, {reduced, true, full}, api);
+    FormulaRegions regions;
+    analyzePage(r, {reduced, true, full}, api, nullptr, &regions);
+    ASSERT_EQ(regions.size(), 4u);
+    for (const auto& region : regions) {
+        EXPECT_STREQ(region.stage, "template");
+        EXPECT_EQ(region.raster, full.size());
+        EXPECT_EQ(region.bounds & region.crop, region.bounds);
+    }
     EXPECT_EQ(r.retries, 12);
     EXPECT_EQ(r.text, "3 < b < 28\n3 ≤ b < 28\n3 > b ≥ 28\n3 ≥ b > 28\n");
     ASSERT_EQ(r.words.size(), 4u);
@@ -364,7 +371,11 @@ TEST(DisplayRecovery, RecoversPairedRowsWithoutEatingProse) {
     }
     OcrResult out;
     out.blocks.push_back({{word("sentence", 410, 300, 96)}, BlockKind::Body});
-    recoverDisplayRows(out, page, nullptr);
+    FormulaRegions regions;
+    recoverDisplayRows(out, page, nullptr, nullptr, &regions);
+    ASSERT_EQ(regions.size(), 1u);
+    EXPECT_EQ(regions.front().raster, page.size());
+    EXPECT_GT(regions.front().crop.width, regions.front().bounds.width);
     ASSERT_EQ(out.blocks.size(), 2u);
     EXPECT_EQ(out.blocks.front().words.front().text, "sentence");
     EXPECT_EQ(out.blocks.back().kind, BlockKind::DisplayMath);

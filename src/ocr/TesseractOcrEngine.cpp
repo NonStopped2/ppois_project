@@ -60,7 +60,12 @@ void TesseractOcrEngine::recognizeFull(const ProcessedImage& processed) {
 }
 
 OcrResult TesseractOcrEngine::recognize(const std::filesystem::path& path) {
-    const auto page = processor_.process(path);
+    return recognizeProcessed(processor_.process(path));
+}
+
+OcrResult TesseractOcrEngine::recognizeProcessed(const ProcessedImage& page, FormulaRegions* trace) {
+    if (trace)
+        trace->clear();
     recognizeFull(page);
     const auto size = page.pixels.size();
     const std::unique_ptr<char[]> text(engine_.GetUTF8Text());
@@ -88,7 +93,7 @@ OcrResult TesseractOcrEngine::recognize(const std::filesystem::path& path) {
         }
     }
     // Iterators are gone before any local SetImage. The original PDF uses recognizePage only.
-    analyzePage(result, page, engine_, &models_);
+    analyzePage(result, page, engine_, &models_, trace);
     return result;
 }
 

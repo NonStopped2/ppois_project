@@ -10,21 +10,41 @@
 using namespace lecture2pdf;
 
 int main(int argc, char** argv) try {
-    if (argc < 4 || std::string(argv[1]) != "--diagnose") {
-        std::cerr << "Usage: lecture2pdf_inspect --diagnose NEW_DIRECTORY IMAGE...\n";
+    const bool regionsOnly = argc >= 2 && std::string(argv[1]) == "--regions";
+    if (argc < 4 || (!regionsOnly && std::string(argv[1]) != "--diagnose")) {
+        std::cerr << "Usage: lecture2pdf_inspect (--diagnose|--regions) NEW_DIRECTORY IMAGE...\n";
         return 2;
     }
     const std::filesystem::path dir(argv[2]);
     if (!std::filesystem::create_directory(dir))
         throw std::runtime_error("Choose a new directory");
+#if defined(__unix__) || defined(__APPLE__)
+    if (regionsOnly)
+        std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+#endif
     TesseractOcrEngine engine;
     for (int i = 3; i < argc; ++i) {
         const auto prefix = (dir / std::to_string(i - 2)).string();
         const auto start = std::chrono::steady_clock::now();
-        auto result = engine.recognize(argv[i]);
-        const auto elapsed = std::chrono::steady_clock::now() - start;
         auto page = ImageProcessor{}.process(argv[i]);
-        cv::imwrite(prefix + "-rectified.png", page.fullSize);
+        FormulaRegions regions;
+        auto result = engine.recognizeProcessed(page, regionsOnly ? &regions : nullptr);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (!cv::imwrite(prefix + "-rectified.png", page.fullSize))
+            throw std::runtime_error("Cannot save rectified slide");
+        if (regionsOnly) {
+            cv::FileStorage log(prefix + ".json", cv::FileStorage::WRITE | cv::FileStorage::FORMAT_JSON);
+            if (!log.isOpened())
+                throw std::runtime_error("Cannot save region data");
+            log << "rectified" << page.fullSize.size() << "perspective" << int(page.perspectiveCorrected)
+                << "elapsed_ms" << std::chrono::duration<double, std::milli>(elapsed).count()
+                << "regions" << "[";
+            for (const auto& region : regions)
+                log << "{" << "stage" << region.stage << "bounds" << region.bounds << "crop" << region.crop
+                    << "raster" << region.raster << "}";
+            log << "]";
+            continue;
+        }
         std::ofstream(prefix + "-raw.txt") << result.rawText;
         cv::imwrite(prefix + "-page.png", page.pixels);
         cv::FileStorage log(prefix + ".json", cv::FileStorage::WRITE | cv::FileStorage::FORMAT_JSON);

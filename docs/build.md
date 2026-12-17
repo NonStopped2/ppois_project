@@ -107,7 +107,7 @@ pdftoppm -r 150 -png notes.pdf ../ocr-review/render
 
 ```sh
 python3.12 -m venv ../ocr-venv
-../ocr-venv/bin/python -m pip install rapid-latex-ocr==0.0.9 requests
+../ocr-venv/bin/python -m pip install rapid-latex-ocr==0.0.9 tokenizers==0.21.4 requests
 ../ocr-venv/bin/python tools/check_formulas.py ../ocr-review /path/to/models
 ```
 
@@ -208,7 +208,7 @@ SUMS="$PWD/tools/models.sha256"
 (cd "$D/models" && sha256sum --check "$SUMS")
 python3.12 -m venv "$D/venv"
 "$D/venv/bin/python" -m pip install --no-deps rapid-latex-ocr==0.0.9
-"$D/venv/bin/python" -m pip install numpy==1.26.4 opencv-python-headless==4.11.0.86 Pillow PyYAML chardet requests tqdm tokenizers onnxruntime
+"$D/venv/bin/python" -m pip install numpy==1.26.4 opencv-python-headless==4.11.0.86 Pillow PyYAML chardet requests tqdm tokenizers==0.21.4 onnxruntime
 install -m 0644 tools/ocr_worker.py "$D/ocr_worker.py"
 "$D/venv/bin/python" -IB tests/worker_test.py
 export OMP_THREAD_LIMIT=1

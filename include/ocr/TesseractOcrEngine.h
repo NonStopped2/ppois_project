@@ -2,6 +2,7 @@
 
 #include "ocr/IOcrEngine.h"
 #include "ocr/LocalModels.h"
+#include "ocr/SlideRegions.h"
 #include "processing/ImageProcessor.h"
 
 #include <tesseract/baseapi.h>
@@ -13,6 +14,7 @@ class TesseractOcrEngine final : public IOcrEngine {
 public:
     explicit TesseractOcrEngine(const std::string& languages = "rus+eng");
     OcrResult recognize(const std::filesystem::path& path) override;
+    OcrResult recognizeProcessed(const ProcessedImage& page, FormulaRegions* trace = nullptr);
 
 private:
     friend class TesseractPdfBackend;

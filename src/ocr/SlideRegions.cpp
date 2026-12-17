@@ -238,7 +238,7 @@ bool continuesBelow(const OcrResult& out, cv::Rect area, const std::string& valu
 }
 
 OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::Rect r,
-                  const std::string& context, bool fraction) {
+                  const std::string& context, bool fraction, FormulaRegions* trace) {
     // Scale padding with glyphs, but never span the gap to another row.
     const int horizontal = std::clamp(r.height / 5, 4, std::max(4, gray.cols / 160));
     const int vertical = std::clamp(r.height / 4, 3, std::max(4, gray.cols / (fraction ? 150 : 240)));
@@ -263,6 +263,8 @@ OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::
             } else if (neighbor.x >= r.br().x)
                 rect.width = std::min(rect.width, neighbor.x - rect.x);
         }
+    if (trace)
+        trace->push_back({fraction ? "fraction" : "expression", r, rect, gray.size()});
     cv::Mat image = gray(rect);
     if (image.total() > 1100000) {
         double scale = std::sqrt(1100000. / image.total());
@@ -298,7 +300,7 @@ OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::
 // corrected photo a fraction can generate separate OCR lines (or none at all).
 // Work in a fixed coordinate system so these distances are independent of DPI.
 void recoverDisplayRows(OcrResult& out, const cv::Mat& gray, LocalModels* models,
-                        tesseract::TessBaseAPI* api) {
+                        tesseract::TessBaseAPI* api, FormulaRegions* trace) {
     if (gray.cols < 500 || gray.rows < gray.cols / 4 || gray.rows > gray.cols * 1.2)
         return;
     const double scale = gray.cols / 1200.;
@@ -385,12 +387,12 @@ void recoverDisplayRows(OcrResult& out, const cv::Mat& gray, LocalModels* models
             ws.erase(std::remove_if(ws.begin(), ws.end(), [&](auto& w) { return inside(r, box(w)); }),
                      ws.end());
         }
-        out.blocks.push_back({{recognize(out, gray, models, r, context, fraction)}, BlockKind::DisplayMath});
+        out.blocks.push_back({{recognize(out, gray, models, r, context, fraction, trace)}, BlockKind::DisplayMath});
     }
     prune(out);
 }
 
-void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
+void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models, FormulaRegions* trace) {
     for (auto r : fractions(gray)) {
         if (std::any_of(out.blocks.begin(), out.blocks.end(), [&](const auto& line) {
                 return line.kind == BlockKind::DisplayMath && !line.words.empty() &&
@@ -421,7 +423,7 @@ void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
             ws.erase(std::remove_if(ws.begin(), ws.end(), [&](auto& w) { return inside(r, box(w)); }),
                      ws.end());
         }
-        out.blocks.push_back({{recognize(out, gray, models, r, context, true)}, BlockKind::DisplayMath});
+        out.blocks.push_back({{recognize(out, gray, models, r, context, true, trace)}, BlockKind::DisplayMath});
     }
     prune(out);
     for (auto& l : out.blocks) {
@@ -449,7 +451,7 @@ void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
                 }
                 area &= cv::Rect(left, 0, right - left, gray.rows);
                 if (area.width > area.height * 2) {
-                    auto math = recognize(out, gray, models, area, hint, false);
+                    auto math = recognize(out, gray, models, area, hint, false, trace);
                     words.erase(words.begin() + 1, words.end() - 1);
                     words.insert(words.begin() + 1, std::move(math));
                 }
@@ -491,7 +493,7 @@ void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
                 i = end;
                 continue;
             }
-            auto math = recognize(out, gray, models, r, context, false);
+            auto math = recognize(out, gray, models, r, context, false, trace);
             words.erase(words.begin() + i, words.begin() + end);
             words.insert(words.begin() + i, std::move(math));
             if (words.size() == 1)
@@ -523,6 +525,8 @@ void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
                     w.bounds.width < 1.1 * w.bounds.height || w.bounds.width > 2 * w.bounds.height || l.light)
                     continue;
                 auto rect = expand(box(w), 5, 6, gray.size());
+                if (trace)
+                    trace->push_back({"index", box(w), rect, gray.size()});
                 auto text = models->read('F', gray(rect), w.text);
                 const bool fallback = text.empty() && !samples.empty();
                 if (fallback)

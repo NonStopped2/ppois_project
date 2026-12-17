@@ -414,7 +414,8 @@ bool confirmIndex(OcrWord& word, const cv::Mat& gray, LocalModels& models) {
     return false;
 }
 
-void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, bool definition = false) {
+void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, FormulaRegions* trace,
+                bool definition = false) {
     const auto& full = page.fullSize;
     const double sx = double(page.pixels.cols) / full.cols, sy = double(page.pixels.rows) / full.rows;
     cv::Rect b(cvRound(f.box.x * sx), cvRound(f.box.y * sy), cvRound(f.box.width * sx),
@@ -435,6 +436,8 @@ void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, bo
     }
     if (definition && (!target || target->words.size() < 2 || b.x > extent(*target).x + 4 * b.height))
         return;
+    if (trace && definition)
+        trace->push_back({"definition", f.box, f.box, full.size()});
     if (!target) {
         out.blocks.emplace_back();
         target = &out.blocks.back();
@@ -667,7 +670,7 @@ std::string blockText(const OcrBlock& block) {
 }
 
 void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBaseAPI& api,
-                 LocalModels* models) {
+                 LocalModels* models, FormulaRegions* trace) {
     prune(out.blocks);
     cv::Mat full, gray;
     cv::cvtColor(page.fullSize, full, cv::COLOR_BGR2GRAY);
@@ -685,7 +688,7 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     if (models)
         models->startPage();
     if (page.perspectiveCorrected)
-        recoverDisplayRows(out, gray, models, &api);
+        recoverDisplayRows(out, gray, models, &api, trace);
     auto covered = [&](const Formula& f) {
         if (!page.perspectiveCorrected)
             return false;
@@ -714,15 +717,17 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     for (auto& f : math.formulas) {
         if (covered(f))
             continue;
+        if (trace)
+            trace->push_back({"template", f.box, pad(f.box, 5, source.fullSize.size()), source.fullSize.size()});
         if (models && models->enabled())
             checkFormula(f, source.fullSize, *models, out);
-        insertMath(out, source, f);
+        insertMath(out, source, f, trace);
     }
     if (models && models->enabled())
         recoverPanels(out, page.pixels, gray, *models);
     for (auto& f : math.definitions)
         if (!covered(f))
-            insertMath(out, source, f, true);
+            insertMath(out, source, f, trace, true);
     clean(out);
     markers(out, gray, api);
     // Rule out broken panel edges, but retain real punctuation in sentences.
@@ -742,7 +747,7 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
         }
     }
     prune(out.blocks);
-    readExpressions(out, gray, models);
+    readExpressions(out, gray, models, trace);
     // Fallback for math-like regions the template parser could not resolve.
     for (auto& line : out.blocks) {
         if (line.kind != BlockKind::Body)
@@ -769,8 +774,11 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             const bool special = index || t.find("√") != std::string::npos ||
                                  t.find("≠") != std::string::npos || t.find("±") != std::string::npos ||
                                  t.find("≤") != std::string::npos || t.find("≥") != std::string::npos;
-            if (index && models && models->enabled() && confirmIndex(words[i], gray, *models))
+            if (index && models && models->enabled() && confirmIndex(words[i], gray, *models)) {
+                if (trace)
+                    trace->push_back({"index", box(words[i]), pad(box(words[i]), 5, gray.size()), gray.size()});
                 continue;
+            }
             if (!chain && !raised && !special)
                 continue;
             size_t start = i, end = chain ? i + 4 : i;
@@ -782,6 +790,8 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             cv::Rect area;
             for (size_t k = start; k <= end; ++k)
                 area |= box(words[k]);
+            if (trace)
+                trace->push_back({"symbol", area, pad(area, 5, gray.size()), gray.size()});
             if (models && models->enabled()) {
                 std::string context;
                 for (size_t k = start; k <= end; ++k)

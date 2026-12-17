@@ -45,3 +45,5 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Integration tests with real OCR and Poppler
         run: /usr/bin/python3 tests/pdf_integration.py --binary build/lecture2pdf_pdf_demo --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+      - name: Check optional detector protocol and PDF fallback
+        run: /usr/bin/python3 tests/detector_integration.py build/lecture2pdf_pdf_demo /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf

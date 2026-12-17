@@ -539,8 +539,27 @@ class Reader:
         self.text = self.math = None
         self.retries = deque()
         self.secondary = None
+        self.retry_pix_at = 0.
+        self.detector = None
         self.window = int(os.environ.get("LECTURE2PDF_OCR_SECONDS", "60"))
         self.extra_limit = 5 + .5 * (self.window - 25)
+
+    def detect(self, image):
+        # -I excludes the script directory. Only load helpers from the installed worker.
+        if self.detector is None:
+            directory = str(ROOT.parent)
+            if directory not in sys.path:
+                sys.path.append(directory)
+            import formula_detector
+            model = formula_detector.load_model(ROOT.parent / "pix2text-mfd-1.5.onnx")
+            self.detector = formula_detector, model
+        mfd, model = self.detector
+        page = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+        tensor, transform = mfd.letterbox(page)
+        output, = model.run(["output0"], {"images": tensor})
+        boxes = mfd.decode(output, transform, image.size, .25)
+        # A valid empty detection is different from a missing model.
+        return "OK" + "".join(" %d %d %d %d" % tuple(b["bounds"]) for b in boxes[:24])
 
     def retry_remaining(self, now):
         # At maximum quality LocalModels.startPage owns the per-slide deadline.
@@ -557,6 +576,8 @@ class Reader:
 
     def pix_pass(self, sample, seconds, deadline=None):
         directory = ROOT.parent / "pix"
+        if self.secondary is False and time.monotonic() >= self.retry_pix_at:
+            self.secondary = None
         if self.secondary is False or (self.secondary is None and not directory.is_dir()):
             return ""
         now = time.monotonic()
@@ -568,6 +589,7 @@ class Reader:
                 self.secondary = PixReader(directory)
             return self.secondary(sample, deadline)
         except Exception:
+            self.retry_pix_at = time.monotonic() + 30
             self.secondary = False
             return ""
 
@@ -649,7 +671,7 @@ class Reader:
             if not hint.strip() and crop.width >= 3 * crop.height:
                 retry_deadline = time.monotonic() + self.window / 4
             cuts = separators(crop)
-            if (cuts and self.secondary is not False
+            if (cuts and (self.secondary is not False or time.monotonic() >= self.retry_pix_at)
                     and (self.secondary is not None or (ROOT.parent / "pix").is_dir())):
                 accepted = self.segmented(crop, hint, cuts, retry_deadline)
                 if accepted or cuts[0][2] == " и ":
@@ -796,6 +818,15 @@ def propose(context, result):
 def recognize(reader, mode, meta, png):
     with Image.open(io.BytesIO(png)) as image:
         if image.width * image.height <= 1200000:
+            if mode == b"D":
+                return reader.detect(image)
+            if mode == b"S" and reader.detector is not None:
+                from formula_connectors import split_bounds
+                parts = split_bounds(np.asarray(image.convert("L")), (0, 0, *image.size))
+                if parts:
+                    left, word, right = parts
+                    return f"{left[2]} {right[0]} {word['text']}"
+                return ""
             if mode in (b"M", b"F"):
                 return reader.formula(image, meta.decode("utf-8"), mode == b"F")
             elif mode in (b"T", b"H"):

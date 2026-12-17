@@ -1,4 +1,5 @@
-"""Conservative offline splitting of two formula clauses around a Russian word."""
+"""Conservative local splitting of two formula clauses around a Russian word."""
+from pathlib import Path
 import subprocess
 
 import cv2
@@ -10,10 +11,12 @@ def read_word(glyph):
     resized = cv2.resize(255 - glyph, (round(50*w/h), 50))
     pad = cv2.copyMakeBorder(resized, 15, 15, 20, 20, cv2.BORDER_CONSTANT, value=255)
     try:
-        proc = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "-l", "rus"],
+        local = Path(__file__).absolute().with_name("tesseract")
+        binary = str(local) if local.is_file() else "tesseract"
+        proc = subprocess.run([binary, "stdin", "stdout", "--psm", "7", "-l", "rus"],
                               input=cv2.imencode(".png", pad)[1].tobytes(),
                               capture_output=True, check=True, timeout=5)
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.SubprocessError):
         return ""
     return proc.stdout.decode("utf-8").strip().casefold()
 

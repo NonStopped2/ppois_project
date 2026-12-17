@@ -64,12 +64,12 @@ int borderMargin(cv::Size size) {
     return std::max(5, std::min(size.width, size.height) / 50);
 }
 
-bool isPlausibleSlide(const std::vector<cv::Point>& corners, cv::Size imageSize) {
+bool isPlausibleSlide(const std::vector<cv::Point>& corners, cv::Size imageSize, bool allowSides = false) {
     const int shortEdge = std::min(imageSize.width, imageSize.height);
     const int margin = borderMargin(imageSize);
     for (std::size_t index = 0; index < corners.size(); ++index) {
         const auto corner = corners[index];
-        if (corner.x < margin || corner.y < margin || corner.x >= imageSize.width - margin ||
+        if ((!allowSides && (corner.x < margin || corner.x >= imageSize.width - margin)) || corner.y < margin ||
             corner.y >= imageSize.height - margin) {
             return false;
         }
@@ -111,7 +111,7 @@ bool separatesSlideFromBackground(const cv::Mat& gray, const std::vector<cv::Poi
 
 // A bright slide body often has a darker title above it. Measure the
 // coloured band in projective coordinates, excluding the browser bar.
-std::optional<Corners> titledSlide(const cv::Mat& thumbnail, const cv::Mat& gray) {
+std::optional<Corners> titledSlide(const cv::Mat& thumbnail, const cv::Mat& gray, bool muted = false) {
     cv::Mat body = gray > 165;
     cv::morphologyEx(body, body, cv::MORPH_CLOSE, cv::getStructuringElement(cv::MORPH_RECT, {7, 7}));
     std::vector<std::vector<cv::Point>> contours;
@@ -128,7 +128,7 @@ std::optional<Corners> titledSlide(const cv::Mat& thumbnail, const cv::Mat& gray
             continue;
         std::vector<cv::Point> q;
         cv::approxPolyDP(contour, q, .02 * cv::arcLength(contour, true), true);
-        if (q.size() != 4 || !cv::isContourConvex(q) || !isPlausibleSlide(q, gray.size()) ||
+        if (q.size() != 4 || !cv::isContourConvex(q) || !isPlausibleSlide(q, gray.size(), muted) ||
             std::abs(cv::contourArea(q) - area) > .06 * area)
             continue;
         if (cv::contourArea(q, true) < 0)
@@ -145,16 +145,26 @@ std::optional<Corners> titledSlide(const cv::Mat& thumbnail, const cv::Mat& gray
         cv::warpPerspective(thumbnail, title, transform, {400, 80});
         cv::cvtColor(title, hsv, cv::COLOR_BGR2HSV);
         cv::inRange(hsv, cv::Scalar(0, 82, 65), cv::Scalar(180, 255, 255), ink);
+        // Some projectors produce a desaturated blue band. Only relax the
+        // side margin for a wide, bright body with this continuous header.
+        if (muted) {
+            if (cv::contourArea(q) < .24 * gray.total() ||
+                cv::norm(src[0] - src[1]) < .6 * gray.cols)
+                continue;
+            cv::inRange(hsv, cv::Scalar(95, 32, 65), cv::Scalar(140, 255, 175), ink);
+        }
         int start = 80;
         for (int y = 75; y >= 0; --y) {
             if (cv::countNonZero(ink.row(y)) < 60)
                 break;
             start = y;
         }
-        if (start < 2 || start > 66)
+        if (start < 2 || start > (muted ? 56 : 66))
             continue;
         dst[0].y = dst[1].y = start - 1;
         cv::perspectiveTransform(dst, src, transform.inv());
+        if (muted && src[1].x > gray.cols - 1 && src[1].x < gray.cols * 1.04)
+            src[1].x = float(gray.cols - 1);
         if (src[0].y >= 0 && src[1].y >= 0 && src[0].x >= 0 && src[1].x < gray.cols)
             return src;
     }
@@ -197,7 +207,10 @@ std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
     cv::Mat gray;
     cv::cvtColor(thumbnail, gray, cv::COLOR_BGR2GRAY);
     cv::GaussianBlur(gray, gray, {5, 5}, 0);
-    if (auto slide = titledSlide(thumbnail, gray)) {
+    auto slide = titledSlide(thumbnail, gray);
+    if (!slide && gray.rows > gray.cols)
+        slide = titledSlide(thumbnail, gray, true);
+    if (slide) {
         for (auto& pt : *slide) {
             pt.x *= float(pixels.cols) / size.width;
             pt.y *= float(pixels.rows) / size.height;

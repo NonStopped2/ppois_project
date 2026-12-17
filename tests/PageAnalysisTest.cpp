@@ -19,13 +19,44 @@ OcrWord word(std::string text, int x, int y, int width = 60, float confidence = 
     return {std::move(text), {x, y, width, 32}, confidence};
 }
 OcrResult analyze(std::vector<OcrBlock> blocks,
-                  cv::Mat im = cv::Mat(700, 1400, CV_8UC3, cv::Scalar::all(255))) {
+                  cv::Mat im = cv::Mat(700, 1400, CV_8UC3, cv::Scalar::all(255)),
+                  bool corrected = false) {
     OcrResult out{"", {}, im.cols, im.rows, std::move(blocks)};
     tesseract::TessBaseAPI api;
     if (api.Init(nullptr, "eng") != 0)
         throw std::runtime_error("Missing English OCR");
-    analyzePage(out, {im, false, im}, api);
+    analyzePage(out, {im, corrected, im}, api);
     return out;
+}
+
+TEST(PageAnalysis, ProjectedCursorRequiresMatchingPixels) {
+    cv::Mat im(1000, 1400, CV_8UC3, cv::Scalar::all(255));
+    cv::Mat pointer(12, 10, CV_8UC3, cv::Scalar::all(255));
+    cv::line(pointer, {0, 0}, {0, 10}, {});
+    cv::line(pointer, {1, 0}, {9, 7}, {});
+    cv::line(pointer, {4, 9}, {6, 11}, {});
+    cv::resize(pointer, im(cv::Rect(800, 500, 20, 36)), {20, 36}, 0, 0, cv::INTER_NEAREST);
+    OcrBlock line{{word("Value", 100, 500), {"b", {800, 500, 20, 36}, 45}}};
+    EXPECT_EQ(analyze({line}, im, true).text, "Value\n");
+    EXPECT_NE(analyze({line}, im).text.find("b"), std::string::npos);
+    im.setTo(cv::Scalar::all(255));
+    EXPECT_NE(analyze({line}, im, true).text.find("b"), std::string::npos);
+}
+
+TEST(PageAnalysis, ProjectionControlsKeepNumbersAndPrintedUnits) {
+    cv::Mat im(1000, 1400, CV_8UC3, cv::Scalar::all(225));
+    im(cv::Rect(1100, 970, 6, 14)).setTo(cv::Scalar::all(115));
+    im(cv::Rect(100, 180, 300, 10)).setTo(cv::Scalar::all(60));
+    OcrBlock icon{{{"ut", {1100, 970, 18, 14}, 50}}};
+    OcrBlock border{{{"noise", {100, 180, 300, 10}, 25}}};
+    OcrBlock body{{word("Lecture", 100, 450)}};
+    auto result = analyze({body, icon, border}, im, true);
+    EXPECT_EQ(result.text, "Lecture\n");
+    icon.words.front().text = "42";
+    EXPECT_NE(analyze({body, icon}, im, true).text.find("42"), std::string::npos);
+    im(cv::Rect(1100, 970, 6, 14)).setTo(cv::Scalar::all(15));
+    icon.words.front().text = "kg";
+    EXPECT_NE(analyze({body, icon}, im, true).text.find("kg"), std::string::npos);
 }
 
 void checkSlide(cv::Scalar background, cv::Scalar ink, bool gradient = false, bool italic = false,

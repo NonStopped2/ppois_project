@@ -1,3 +1,4 @@
+#include "RegionReading.h"
 #include "ocr/SlideRegions.h"
 #include "ocr/LocalModels.h"
 #include "ocr/PageAnalysis.h"
@@ -10,17 +11,8 @@
 #include <cctype>
 
 namespace lecture2pdf {
+using namespace regions;
 namespace {
-cv::Rect box(const OcrWord& w) {
-    auto b = w.bounds;
-    return {b.x, b.y, b.width, b.height};
-}
-OcrBounds bounds(cv::Rect r) {
-    return {r.x, r.y, r.width, r.height};
-}
-cv::Rect expand(cv::Rect r, int dx, int dy, cv::Size size) {
-    return cv::Rect(r.x - dx, r.y - dy, r.width + 2 * dx, r.height + 2 * dy) & cv::Rect({}, size);
-}
 void prune(OcrResult& out) {
     auto& lines = out.blocks;
     lines.erase(std::remove_if(lines.begin(), lines.end(), [](auto& l) { return l.words.empty(); }),
@@ -125,7 +117,9 @@ std::vector<cv::Rect> fractions(const cv::Mat& gray) {
     return rows;
 }
 
-bool prose(const std::string& s) {
+} // namespace
+
+bool regions::prose(const std::string& s) {
     if (s.size() <= 64 && s.find_first_of("=^") != std::string::npos &&
         s.find_first_of("\xd0\xd1") == std::string::npos)
         return false;
@@ -141,6 +135,7 @@ bool prose(const std::string& s) {
     return s == "и" || s == "в" || s == "с" || s == "на" || s == "то" || s == "из" || s == "по" ||
            s == "до" || s == "от" || s == "не" || s == "что" || s == "and" || s == "is" || s == "of";
 }
+namespace {
 bool strong(const std::string& s) {
     for (auto term : {"=", "≤", "≥", "±", "≠", "≈", "√", "×", "Δ", "δ", "∑",
                       "∫", "∞", "→", "∂", "^", "_", "∏", "π", "·", "−"})
@@ -237,7 +232,9 @@ bool continuesBelow(const OcrResult& out, cv::Rect area, const std::string& valu
     return false;
 }
 
-OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::Rect r,
+} // namespace
+
+OcrWord regions::recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::Rect r,
                   const std::string& context, bool fraction, FormulaRegions* trace) {
     // Scale padding with glyphs, but never span the gap to another row.
     const int horizontal = std::clamp(r.height / 5, 4, std::max(4, gray.cols / 160));
@@ -294,7 +291,6 @@ OcrWord recognize(OcrResult& out, const cv::Mat& gray, LocalModels* models, cv::
     cv::imencode(".png", paper, word.crop);
     return word;
 }
-} // namespace
 
 // Recover isolated display rows before template matching. In a perspective-
 // corrected photo a fraction can generate separate OCR lines (or none at all).
@@ -548,10 +544,18 @@ void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models, F
 
 // Read each line of a saturated panel separately. A title need not have
 // survived the first OCR pass. Never replace a panel with a partial reading.
-void recoverPanels(OcrResult& out, const cv::Mat& color, const cv::Mat& gray, LocalModels& models) {
+void recoverPanels(OcrResult& out, const cv::Mat& color, const cv::Mat& gray, LocalModels& models, bool detected) {
     cv::Mat hsv, mask;
     cv::cvtColor(color, hsv, cv::COLOR_BGR2HSV);
     cv::inRange(hsv, cv::Scalar(32, 78, 60), cv::Scalar(140, 255, 255), mask);
+    // Preserve the normal panel pass. Retry only uncovered panels where
+    // saturation alone joined the header to a pale projected background.
+    if (detected) {
+        cv::inRange(hsv, cv::Scalar(95, 32, 60), cv::Scalar(140, 255, 185), mask);
+        mask &= gray < 175;
+        cv::morphologyEx(mask, mask, cv::MORPH_OPEN, cv::getStructuringElement(cv::MORPH_RECT, {13, 19}));
+        cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, cv::getStructuringElement(cv::MORPH_RECT, {19, 19}));
+    }
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     for (auto& c : contours) {
@@ -567,6 +571,13 @@ void recoverPanels(OcrResult& out, const cv::Mat& color, const cv::Mat& gray, Lo
             cv::contourArea(c) < .76 * w * h)
             continue;
         auto area = band.boundingRect() & cv::Rect({}, gray.size());
+        if (detected && std::any_of(out.blocks.begin(), out.blocks.end(), [&](const auto& line) {
+                return std::any_of(line.words.begin(), line.words.end(), [&](const auto& w) {
+                    return inside(area, box(w)) && (w.kind != WordKind::Text ||
+                           w.reason == "PP-OCRv5 panel" || (w.confidence >= 80 && prose(w.text)));
+                });
+            }))
+            continue;
         auto rot = cv::getRotationMatrix2D(band.center, band.angle, 1);
         rot.at<double>(0, 2) += w * .5 - band.center.x;
         rot.at<double>(1, 2) += h * .5 - band.center.y;
@@ -610,6 +621,26 @@ void recoverPanels(OcrResult& out, const cv::Mat& color, const cv::Mat& gray, Lo
             cv::Mat crop;
             cv::bitwise_not(flat(roi), crop);
             auto text = models.read('H', crop, "");
+            // A final Greek symbol can make an otherwise readable title fail
+            // the text alphabet check. Require independent confirmation of both parts.
+            if (text.empty() && detected && line == lines.back()) {
+                for (int x = ink.br().x - line.height / 4; x > ink.x + 2 * line.height &&
+                     x > ink.br().x - 2 * line.height; --x) {
+                    const int gap = std::max(3, line.height / 6);
+                    if (cv::countNonZero(bright(cv::Rect(x - gap, ink.y, gap, ink.height))))
+                        continue;
+                    const auto padded = expand(ink, line.height / 4, line.height * 3 / 8, flat.size());
+                    cv::Mat letters;
+                    cv::bitwise_not(flat(padded).colRange(0, x - padded.x - gap / 2), letters);
+                    auto prefix = models.read('H', letters, "");
+                    if (!prefix.empty()) {
+                        auto symbol = models.read('F', crop.colRange(x - roi.x - gap, crop.cols), "");
+                        if (symbol == "δ" || symbol == "Δ" || symbol == "α" || symbol == "β" || symbol == "π")
+                            text = prefix + " " + symbol;
+                    }
+                    break;
+                }
+            }
             if (text.empty()) {
                 title.clear();
                 break;

@@ -19,8 +19,7 @@ int main(int argc, char** argv) try {
     if (!std::filesystem::create_directory(dir))
         throw std::runtime_error("Choose a new directory");
 #if defined(__unix__) || defined(__APPLE__)
-    if (regionsOnly)
-        std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
 #endif
     TesseractOcrEngine engine;
     for (int i = 3; i < argc; ++i) {

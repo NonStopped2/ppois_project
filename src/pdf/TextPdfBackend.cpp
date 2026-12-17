@@ -425,6 +425,13 @@ class PageWriter {
             b.words.front().text.find("⟦") != std::string::npos &&
             equation(mathSpacing(b.words.front().text)))
             return;
+        const bool pair = display && b.words.size() == 3 &&
+                          (b.words[1].text == "или" || b.words[1].text == "при");
+        const bool fractionPair = pair && (b.words[0].text.find("⟦") != std::string::npos ||
+                                           b.words[2].text.find("⟦") != std::string::npos);
+        // Keep short conditions on the same baseline as their connector.
+        // Full-width review images would force a break after each expression.
+        const bool conditions = pair && !fractionPair && b.words[1].text == "при";
         const bool bullet = notes_ && b.kind == BlockKind::Item && b.words.front().text == "•";
         const double size = heading ? titleSize : display ? equationSize : bodySize;
         std::string text;
@@ -436,9 +443,11 @@ class PageWriter {
         for (size_t i = bullet ? 1 : 0; i < b.words.size(); ++i) {
             const auto& w = b.words[i];
             if (!text.empty())
-                text += ' ';
+                text += fractionPair && i == 1 ? '\n' : ' ';
             if (w.kind == WordKind::Review) {
-                auto* shape = notes_ && !w.crop.empty() ? reviewShape(w.crop, size, display) : nullptr;
+                auto* shape = notes_ && !w.crop.empty()
+                                  ? reviewShape(w.crop, conditions ? size * .72 : size, display && !conditions)
+                                  : nullptr;
                 if (shape) {
                     const auto start = text.size();
                     text += "\uFFFC";

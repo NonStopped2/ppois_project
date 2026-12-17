@@ -136,3 +136,16 @@ TEST(ImageProcessor, KeepsDarkTitleAboveBrightSlideBody) {
     ASSERT_NEAR(fixed.fullSize.rows, 480, 12);
     EXPECT_LT(fixed.fullSize.at<cv::Vec3b>(25, 15)[2], 80);
 }
+
+TEST(ImageProcessor, RecoversMutedHeaderNearPhotoEdgeOnlyWithColourEvidence) {
+    cv::Mat photo(1000, 750, CV_8UC3, cv::Scalar::all(35));
+    cv::rectangle(photo, {86, 330}, {749, 830}, cv::Scalar::all(227), cv::FILLED);
+    EXPECT_FALSE(ImageProcessor{}.process(photo).perspectiveCorrected);
+    cv::rectangle(photo, {86, 217}, {749, 329}, cv::Scalar(110, 82, 83), cv::FILLED);
+    cv::putText(photo, "Lecture", {110, 275}, cv::FONT_HERSHEY_SIMPLEX, 1, cv::Scalar::all(245), 2);
+    auto slide = ImageProcessor{}.process(photo);
+    ASSERT_TRUE(slide.perspectiveCorrected);
+    EXPECT_NEAR(slide.fullSize.rows, 613, 12);
+    EXPECT_LT(slide.fullSize.at<cv::Vec3b>(20, 50)[1], 120);
+    EXPECT_GT(slide.fullSize.at<cv::Vec3b>(200, 50)[1], 200);
+}

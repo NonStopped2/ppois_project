@@ -1,6 +1,7 @@
 #pragma once
 #include "ocr/IOcrEngine.h"
 #include <opencv2/core.hpp>
+#include <optional>
 
 namespace tesseract {
 class TessBaseAPI;
@@ -17,7 +18,10 @@ struct FormulaRegion {
 };
 using FormulaRegions = std::vector<FormulaRegion>;
 
-void recoverPanels(OcrResult&, const cv::Mat& color, const cv::Mat& gray, LocalModels&);
+std::optional<std::vector<cv::Rect>> detectFormulas(const cv::Mat& color, cv::Size size, LocalModels&);
+void recoverDetected(OcrResult&, const std::vector<cv::Rect>& proposals, const cv::Mat& gray, LocalModels&,
+                     tesseract::TessBaseAPI&, FormulaRegions* trace = nullptr);
+void recoverPanels(OcrResult&, const cv::Mat& color, const cv::Mat& gray, LocalModels&, bool detected = false);
 void recoverDisplayRows(OcrResult&, const cv::Mat& gray, LocalModels*, tesseract::TessBaseAPI* api = nullptr,
                         FormulaRegions* trace = nullptr);
 void readExpressions(OcrResult&, const cv::Mat& gray, LocalModels*, FormulaRegions* trace = nullptr);

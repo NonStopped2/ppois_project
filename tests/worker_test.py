@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -73,7 +73,6 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in reader.pix_pass.call_args_list], [16, 16])
 
     def test_empty_context_deadline_does_not_affect_next_fragment(self):
-        from unittest.mock import patch
         reader = worker["Reader"]()
         reader.window = 120
         reader.secondary = Mock(return_value="t=u")
@@ -336,6 +335,31 @@ class WorkerTests(unittest.TestCase):
         reader.math = Mock(side_effect=[("?", 0), ("?", 0)] + [("x=4", 0)] * 3)
         reader.secondary = Mock(side_effect=RuntimeError())
         self.assertEqual(reader.formula(Image.linear_gradient("L").resize((120, 35)), "x=4", True), "x=4")
+
+    def test_pix_recovers_after_temporary_failure(self):
+        reader = worker["Reader"]()
+        reader.secondary = Mock(side_effect=RuntimeError())
+        new_model = Mock(return_value="x=4")
+        with patch("time.monotonic", return_value=100) as now, patch.object(Path, "is_dir", return_value=True), \
+                patch.dict(reader.pix_pass.__globals__, PixReader=Mock(return_value=new_model)):
+            self.assertEqual(reader.pix_pass(None, 1), "")
+            now.return_value = 129
+            self.assertEqual(reader.pix_pass(None, 1), "")
+            new_model.assert_not_called()
+            now.return_value = 130
+            self.assertEqual(reader.pix_pass(None, 1), "x=4")
+
+    def test_detector_bounds_and_empty_page(self):
+        reader = worker["Reader"]()
+        detector, model = Mock(), Mock()
+        reader.detector = detector, model
+        detector.letterbox.return_value = (None, None)
+        model.run.return_value = [None]
+        image = Image.new("RGB", (768, 384))
+        detector.decode.return_value = []
+        self.assertEqual(reader.detect(image), "OK")
+        detector.decode.return_value = [{"bounds": [10, 20, 50, 30]}] * 30
+        self.assertEqual(reader.detect(image), "OK" + " 10 20 50 30" * 24)
 
     def test_text_safeguards(self):
         propose = worker["propose"]

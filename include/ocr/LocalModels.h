@@ -17,6 +17,7 @@ class LocalModels {
     void startPage();
     std::string read(char mode, const cv::Mat& crop, const std::string& context);
     bool enabled() const;
+    bool useDetector() const { return detector_ && enabled(); }
     int mathReplies() const {
         return math_;
     }
@@ -25,6 +26,7 @@ class LocalModels {
     using Clock = std::chrono::steady_clock;
     Clock::time_point deadline_{}, retryAfter_{};
     std::string home_;
+    bool detector_ = false;
     int seconds_ = 60;
     int channel_ = -1, pid_ = -1, math_ = 0, lines_ = 0;
     bool openWorker();

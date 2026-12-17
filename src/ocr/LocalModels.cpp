@@ -22,6 +22,8 @@ namespace lecture2pdf {
 using namespace std::chrono_literals;
 
 LocalModels::LocalModels() {
+    const char* mfd = std::getenv("LECTURE2PDF_MFD");
+    detector_ = mfd && std::strcmp(mfd, "1") == 0;
     const char* dir = std::getenv("LECTURE2PDF_OCR_HOME");
     if (dir && *dir == '/')
         home_ = dir;

@@ -233,6 +233,49 @@ void recoverLines(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& a
     prune(out.blocks);
 }
 
+// A coloured header can absorb the first body line in full-page OCR.
+// Only fill an empty strip and require two matching, high-confidence reads.
+void recoverPanelBody(OcrResult& out, const cv::Mat& gray, LocalModels& models) {
+    std::vector<OcrBlock> extra;
+    for (const auto& line : out.blocks) {
+        if (line.words.empty() || line.words.front().reason != "PP-OCRv5 panel")
+            continue;
+        auto panel = extent(line);
+        auto r = cv::Rect(panel.x, panel.br().y, panel.width, panel.height) & cv::Rect({}, gray.size());
+        if (r.height < 25 || r.height > gray.rows / 8 || cv::mean(gray(r))[0] < 165)
+            continue;
+        cv::Mat ink;
+        cv::threshold(gray(r), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+        int top = 0, bottom = 0;
+        for (int y = 0; y < ink.rows; ++y) {
+            if (cv::countNonZero(ink.row(y)) < .012 * r.width)
+                continue;
+            if (y - bottom > 3) {
+                if (bottom - top > .2 * r.height)
+                    break;
+                top = y;
+            }
+            bottom = y + 1;
+        }
+        if (bottom - top < .2 * r.height || top < 4 || bottom > r.height - 4)
+            continue;
+        auto row = cv::Rect(r.x, r.y + top, r.width, bottom - top);
+        if (std::any_of(out.blocks.begin(), out.blocks.end(), [&](const auto& b) {
+                return !(extent(b) & row).empty();
+            }))
+            continue;
+        auto read = [&](int padding) {
+            int dy = std::min({padding, top, r.height - bottom});
+            return models.read('H', gray(cv::Rect(row.x, row.y - dy, row.width, row.height + 2 * dy)), "");
+        };
+        auto value = read(5);
+        if (std::count(value.begin(), value.end(), ' ') >= 2 && value.find_first_of("0123456789") == std::string::npos &&
+            top >= 7 && r.height - bottom >= 7 && value == read(8))
+            extra.push_back({{{value, bounds(row), 95, WordKind::Text, {}, {}, {}, "confirmed panel body"}}});
+    }
+    out.blocks.insert(out.blocks.end(), extra.begin(), extra.end());
+}
+
 // A short Latin token embedded between Cyrillic words can be a real acronym.
 // Re-read the whole line and accept only a visually equivalent alternative
 // backed by the same surrounding words, never transliterate the OCR output.
@@ -436,6 +479,14 @@ void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, Fo
     }
     if (definition && (!target || target->words.size() < 2 || b.x > extent(*target).x + 4 * b.height))
         return;
+    // A definition template may match the last glyph of a whole word
+    // followed by a dash. Never discard the prefix of that word.
+    if (definition && std::any_of(target->words.begin(), target->words.end(), [&](const auto& w) {
+            const auto prior = box(w);
+            return w.kind == WordKind::Text && !(prior & b).empty() && w.text.size() > 3 &&
+                   prior.x + b.height < b.x;
+        }))
+        return;
     if (trace && definition)
         trace->push_back({"definition", f.box, f.box, full.size()});
     if (!target) {
@@ -470,6 +521,73 @@ void insertMath(OcrResult& out, const ProcessedImage& page, const Formula& f, Fo
                      [](auto& a, auto& b) { return a.bounds.x < b.bounds.x; });
     if (target->words.size() == 1 && !definition)
         target->kind = BlockKind::DisplayMath;
+    prune(out.blocks);
+}
+
+// A projected mouse pointer has an outlined diagonal, a hollow centre
+// and a short stem below the arrow. A low-confidence letter alone is not evidence.
+bool pointerShape(const cv::Mat& gray, const OcrWord& word) {
+    auto r = box(word) & cv::Rect({}, gray.size());
+    if (word.kind != WordKind::Text || word.confidence >= 65 || word.text.size() > 2 ||
+        r.height < 18 || r.height > gray.rows * .045 || r.width < .43 * r.height ||
+        r.width > .78 * r.height)
+        return false;
+    cv::Mat tile;
+    cv::resize(gray(r), tile, {10, 12}, 0, 0, cv::INTER_AREA);
+    auto pixel = [&](int x, int y) { return int(tile.at<unsigned char>(y, x)); };
+    if (pixel(3, 6) - pixel(0, 6) < 55 || pixel(4, 6) - pixel(4, 9) < 55 ||
+        pixel(2, 11) - pixel(6, 11) < 45)
+        return false;
+    int diagonal = 0;
+    for (int y = 2; y <= 6; ++y) {
+        const int edge = std::min(pixel(y + 1, y), pixel(y + 2, y));
+        diagonal += pixel(y + 3, y - 1) - edge > 38;
+    }
+    return diagonal >= 4;
+}
+
+void discardProjectionArtifacts(OcrResult& out, const cv::Mat& gray) {
+    for (auto& line : out.blocks) {
+        auto& words = line.words;
+        auto r = extent(line) & cv::Rect({}, gray.size());
+        if (r.empty() || !std::all_of(words.begin(), words.end(), [](const auto& w) {
+                return w.kind == WordKind::Text;
+            }))
+            continue;
+        // The small navigation buttons are clustered at the lower right.
+        // Exclude numbers, single symbols and high-contrast ink.
+        auto faintIcon = [&] {
+            const auto& text = words.front().text;
+            const auto letters = std::count_if(text.begin(), text.end(), [](unsigned char c) {
+                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == 0xd0 || c == 0xd1;
+            });
+            if (letters < 2 || letters > 3 || text.find_first_of("0123456789=+-%") != std::string::npos)
+                return false;
+            double low, high;
+            cv::minMaxLoc(gray(r), &low, &high);
+            return low > 75 && high - low > 40 && high - low < 155;
+        };
+        const bool navigation = r.x > .63 * gray.cols && r.y > .95 * gray.rows &&
+            r.width < .045 * gray.cols && r.height < .022 * gray.rows &&
+            words.size() == 1 && confidence(line) < 78 && r.width <= 1.7 * r.height &&
+            faintIcon();
+        const bool rule = !line.light && confidence(line) < 42 && r.height < .018 * gray.rows &&
+            cv::mean(gray(r))[0] < 105 && (r.width > 8 * r.height || r.height < .006 * gray.rows);
+        if (navigation || rule) {
+            words.clear();
+            out.decisions.push_back(navigation ? "projection controls" : "thin panel border");
+            continue;
+        }
+        if (words.size() > 2 && words.front().text == "|" && line.light &&
+            words.front().bounds.width * 4 < words.front().bounds.height)
+            words.erase(words.begin());
+        const auto& last = words.back();
+        if ((words.size() == 1 || last.bounds.x - box(words[words.size() - 2]).br().x > last.bounds.height) &&
+            pointerShape(gray, last)) {
+            words.pop_back();
+            out.decisions.push_back("projected cursor");
+        }
+    }
     prune(out.blocks);
 }
 
@@ -723,8 +841,18 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             checkFormula(f, source.fullSize, *models, out);
         insertMath(out, source, f, trace);
     }
-    if (models && models->enabled())
+    std::optional<std::vector<cv::Rect>> detected;
+    if (models && models->useDetector()) {
+        detected = detectFormulas(page.fullSize, gray.size(), *models);
+        out.decisions.push_back(detected ? "MFD active" : "MFD unavailable: geometry retained");
+    }
+    if (models && models->enabled()) {
         recoverPanels(out, page.pixels, gray, *models);
+        if (detected)
+            recoverPanels(out, page.pixels, gray, *models, true);
+    }
+    if (page.perspectiveCorrected)
+        discardProjectionArtifacts(out, gray);
     for (auto& f : math.definitions)
         if (!covered(f))
             insertMath(out, source, f, trace, true);
@@ -817,6 +945,10 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             words.insert(words.begin() + start, std::move(mark));
             i = start;
         }
+    }
+    if (detected && models->enabled()) {
+        recoverDetected(out, *detected, gray, *models, api, trace);
+        recoverPanelBody(out, gray, *models);
     }
     retryMixedScript(out, gray, api);
     if (models)

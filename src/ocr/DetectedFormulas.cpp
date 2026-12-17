@@ -2,6 +2,7 @@
 #include "ocr/LocalModels.h"
 
 #include <algorithm>
+#include <cctype>
 #include <memory>
 #include <sstream>
 #include <opencv2/imgcodecs.hpp>
@@ -37,10 +38,117 @@ std::optional<std::vector<cv::Rect>> detectFormulas(const cv::Mat& color, cv::Si
     return proposals;
 }
 
+namespace {
+// A proposal may include a surrounding parenthesis, dash or conjunction.
+// Recheck the word's own pixels without deleting any neighbouring text.
+void retryInline(OcrResult& out, const std::vector<cv::Rect>& proposals, const cv::Mat& gray,
+                 LocalModels& models, tesseract::TessBaseAPI& api) {
+    for (auto& line : out.blocks) {
+        if (line.light || line.kind != BlockKind::Body || line.words.size() < 2)
+            continue;
+        for (auto& word : line.words) {
+            if (!models.enabled() || word.kind != WordKind::Text || !word.exponent.empty() ||
+                !word.suffix.empty() || word.confidence >= 85)
+                continue;
+            const auto b = box(word);
+            if (b.height < 18 || b.width > 3 * b.height || (b & cv::Rect({}, gray.size())) != b)
+                continue;
+            auto hit = std::find_if(proposals.begin(), proposals.end(), [&](auto r) {
+                return r.height <= 2 * b.height && r.width < 3 * b.width &&
+                       (r & b).area() > .4 * b.area();
+            });
+            if (hit == proposals.end())
+                continue;
+            cv::Rect glyph = b;
+            std::string prefix, suffix;
+            const auto& text = word.text;
+            const bool digit = text.size() == 1 && std::isdigit(static_cast<unsigned char>(text[0])) &&
+                               word.confidence < 60 && b.width > .78 * b.height && hit->contains(b.tl());
+            const bool joined = word.confidence < 65 && text.size() == 3 && text.back() == '.' &&
+                                text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 2 &&
+                                hit->x > b.x + b.width / 3 && b.width > 2 * b.height;
+            if (joined) {
+                // A visible gap must separate a short Russian word from a
+                // final variable. Read both parts from the original raster.
+                cv::Mat ink;
+                cv::threshold(gray(b), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+                const int split = hit->x - b.x;
+                if (split <= 0 || split >= b.width)
+                    continue;
+                auto left = cv::boundingRect(ink.colRange(0, split));
+                auto right = cv::boundingRect(ink.colRange(split, b.width));
+                if (left.empty() || right.empty() || split + right.x - left.br().x < .35 * b.height)
+                    continue;
+                auto patch = gray(expand(left + b.tl(), 5, 5, gray.size()));
+                api.SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+                api.SetImage(patch.data, patch.cols, patch.rows, 1, static_cast<int>(patch.step));
+                std::unique_ptr<char[]> result(api.GetUTF8Text());
+                if (!result || api.MeanTextConf() < 78)
+                    continue;
+                prefix = result.get();
+                prefix.erase(prefix.find_last_not_of(" \t\r\n") + 1);
+                if (prefix == "И" && &word != &line.words.front() &&
+                    line.words.front().text.find_first_of("\xd0\xd1") != std::string::npos)
+                    prefix = "и";
+                if (prefix != "и" && prefix != "а" && prefix != "в" && prefix != "с")
+                    continue;
+                prefix += " ";
+                glyph = right + cv::Point(b.x + split, b.y);
+            } else if (!digit) {
+                auto pos = text.find('(', 1);
+                if ((pos != 1 && pos != 2) || pos + 2 >= text.size() || text[pos + 2] != ')' ||
+                    (pos == 2 && text[0] != '(') || !std::isalnum(static_cast<unsigned char>(text[pos-1])) ||
+                    !std::isalnum(static_cast<unsigned char>(text[pos+1])))
+                    continue;
+                prefix = text.substr(0, pos - 1);
+                suffix = text.substr(pos + 3);
+                if (suffix.find_first_not_of(").,") != std::string::npos || suffix.size() > 2)
+                    continue;
+                cv::Mat ink;
+                cv::threshold(gray(b), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+                auto trim = [&](bool start) {
+                    int i = start ? 0 : ink.cols - 1;
+                    const int step = start ? 1 : -1;
+                    auto move = [&](bool filled) {
+                        while (i >= 0 && i < ink.cols && (cv::countNonZero(ink.col(i)) > 0) == filled)
+                            i += step;
+                    };
+                    move(false);
+                    move(true);
+                    move(false);
+                    int width = start ? i : ink.cols - i - 1;
+                    if (width <= 0 || width >= ink.cols / 2)
+                        return false;
+                    glyph.x += start ? width : 0;
+                    glyph.width -= width;
+                    ink = ink.colRange(start ? width : 0, start ? ink.cols : ink.cols - width);
+                    return true;
+                };
+                if ((!prefix.empty() && !trim(true)) || (!suffix.empty() && !trim(false)) ||
+                    (suffix.size() == 2 && !trim(false)))
+                    continue;
+            }
+            auto symbol = models.read('F', gray(expand(glyph, 5, 5, gray.size())), text);
+            if (digit || joined) {
+                if (symbol.size() != (joined ? 2 : 1) || !std::isalpha(static_cast<unsigned char>(symbol[0])) ||
+                    (joined && symbol.back() != '.'))
+                    continue;
+            } else if ((symbol.rfind("Δ(", 0) != 0 && symbol.rfind("δ(", 0) != 0) ||
+                       symbol.back() != ')' || symbol.size() > 8)
+                continue;
+            word = {prefix + symbol + suffix, bounds(b), 95, WordKind::Formula, {}, {}, {},
+                    "inline symbol verified within word"};
+            out.decisions.push_back(word.reason);
+        }
+    }
+}
+} // namespace
+
 // Geometry has already had its turn. Never overwrite confirmed formulas or
 // headings. A detector hit is a location, not evidence for a transcription.
 void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, const cv::Mat& gray,
                      LocalModels& models, tesseract::TessBaseAPI& api, FormulaRegions* trace) {
+    retryInline(out, proposals, gray, models, api);
     auto read = [&](cv::Rect r, std::string hint) {
         if (hint.empty()) {
             auto patch = gray(expand(r, 5, 5, gray.size()));

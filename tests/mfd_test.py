@@ -38,6 +38,28 @@ class DetectionTests(unittest.TestCase):
     def test_different_raster_scales_round_outward(self):
         self.assertEqual(mfd.rescale([1, 2, 3, 5], [8, 8], [12, 14]), [1, 3, 5, 10])
 
+    def test_connector_word_requires_clear_gaps_and_russian_ocr(self):
+        from formula_connectors import split_bounds, split_proposals
+        image = np.full((80, 460), 255, np.uint8)
+        image[20:55, 10:180] = 0
+        image[27:50, 201:247] = 0
+        image[20:55, 277:443] = 0
+        bounds = [10, 10, 433, 55]
+        left, word, right = split_bounds(image, bounds, lambda _: "при")
+        self.assertEqual(left, [10, 10, 170, 55])
+        self.assertEqual(word, {"text": "при", "bounds": [201, 27, 46, 23]})
+        self.assertEqual(right, [277, 10, 166, 55])
+        for reading in ("", "x", "или?", "−", "и", "123", "|"):
+            self.assertIsNone(split_bounds(image, bounds, lambda _: reading))
+        # A continuous fraction bar or baseline must veto the split.
+        image[40, 10:443] = 0
+        self.assertIsNone(split_bounds(image, bounds, lambda _: "или"))
+        item = {"bounds": bounds, "crop": [5, 5, 443, 65]}
+        modes, words = split_proposals(cv2.cvtColor(image, cv2.COLOR_GRAY2BGR),
+                                        {"geometry": [item]})
+        self.assertEqual(modes["geometry"], [item])
+        self.assertFalse(words)
+
     def test_wrong_export_rejected(self):
         with self.assertRaises(ValueError):
             mfd.decode(np.zeros((1, 100, 6)), (0, 0, 768, 768), (768, 768), .25)

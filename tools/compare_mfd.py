@@ -164,9 +164,17 @@ def compare(args):
         output, = model.run(["output0"], {"images": tensor})
         mfd = decode(output, transform, size, args.confidence)
         elapsed = (time.perf_counter() - start) * 1000
+        connectors = []
+        if getattr(args, "split_connectors", False):
+            from formula_connectors import split_proposals
+            split, connectors = split_proposals(page, {"geometry": geometry, "mfd": mfd})
+            geometry, mfd = split["geometry"], split["mfd"]
+            report["split_connectors"] = True
         ordered = geometry + mfd if args.prefer == "geometry" else mfd + geometry
         modes = {"geometry": geometry, "mfd": mfd, "merged": deduplicate(ordered, 0.5)}
         slide = {"size": size, "mfd_ms": elapsed, "predictions": modes}
+        if connectors:
+            slide["connectors"] = connectors
         report["slides"][key] = slide
         for mode, boxes in modes.items():
             overlay(args.output / f"{key}-{mode}.png", page, boxes, truth)
@@ -183,12 +191,16 @@ def compare(args):
 
 
 if __name__ == "__main__":
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("regions", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--prefer", choices=("geometry", "mfd"), default="geometry")
+    parser.add_argument("--split-connectors", action="store_true",
+                        help="Split compound boxes around isolated Russian words using Tesseract")
     parser.add_argument("--confidence", type=float, default=0.25)
     args = parser.parse_args()
     if not 0 < args.confidence <= 1:

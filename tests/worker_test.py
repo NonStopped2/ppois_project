@@ -409,6 +409,15 @@ class WorkerTests(unittest.TestCase):
         detector.decode.return_value = [{"bounds": [10, 20, 50, 30]}] * 30
         self.assertEqual(reader.detect(image), "OK" + " 10 20 50 30" * 24)
 
+    def test_letter_between_list_items_requires_unchanged_digits_and_prose(self):
+        propose = worker["propose"]
+        source = "Выбор (7, 3, 8 w 4)."
+        target = "Выбор (7, 3, 8 и 4)."
+        self.assertEqual(propose(source, target), "4 и")
+        self.assertFalse(propose(source, target.replace("8", "9")))
+        self.assertFalse(propose("Числа 7 w 4", "Числа 7 и 4"))
+        self.assertFalse(propose(source[6:], target[6:]))
+
     def test_text_safeguards(self):
         propose = worker["propose"]
         self.assertEqual(propose("one smali object", "one small object"), "1 small")

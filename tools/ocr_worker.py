@@ -897,6 +897,12 @@ def propose(context, result):
         return ""
     i = diff[0]
     a, b = old[i], new[i]
+    # A one-letter conjunction in a parenthesized enumeration. All digits,
+    # delimiters and the surrounding Russian prose must agree verbatim.
+    if (re.fullmatch("[a-z]", a) and b == "и" and re.search("[а-яё]{3,}", context)
+            and re.search(r"\(\d+(?:,\s*\d+){2,}$", " ".join(old[:i]))
+            and i + 1 < len(old) and re.fullmatch(r"\d+\)[.,;:]?", old[i+1])):
+        return f"{i} {b}"
     if len(a) < 4 or len(a) != len(b) or not a.isalpha() or not b.isalpha():
         return ""
     if not re.fullmatch("[а-яё]{4,48}|[a-z]{4,48}", b):

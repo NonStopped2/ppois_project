@@ -54,6 +54,11 @@ TEST(PageAnalysis, ProjectionControlsKeepNumbersAndPrintedUnits) {
     EXPECT_EQ(result.text, "Lecture\n");
     icon.words.front().text = "42";
     EXPECT_NE(analyze({body, icon}, im, true).text.find("42"), std::string::npos);
+    im(cv::Rect(1112, 970, 6, 14)).setTo(cv::Scalar::all(115));
+    for (const std::string label : {"kg", "кг", "AB", "мс", "15%"}) {
+        icon.words.front().text = label;
+        EXPECT_NE(analyze({body, icon}, im, true).text.find(label), std::string::npos);
+    }
     im(cv::Rect(1100, 970, 6, 14)).setTo(cv::Scalar::all(15));
     icon.words.front().text = "kg";
     EXPECT_NE(analyze({body, icon}, im, true).text.find("kg"), std::string::npos);

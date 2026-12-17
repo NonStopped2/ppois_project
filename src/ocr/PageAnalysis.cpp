@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <memory>
 #include <numeric>
 
@@ -66,7 +67,7 @@ std::vector<Region> regions(const cv::Mat& gray) {
         cv::findContours(closed, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
         for (auto& c : contours) {
             auto r = cv::boundingRect(c);
-            if (r.width < gray.cols * .08 || r.height < gray.rows * .012 || r.height > gray.rows * .13 ||
+            if (r.width < gray.cols * (light ? .08 : .07) || r.height < gray.rows * .012 || r.height > gray.rows * .13 ||
                 r.width < 2 * r.height || r.width > gray.cols * .98)
                 continue;
             std::vector<cv::Point> pts;
@@ -75,6 +76,9 @@ std::vector<Region> regions(const cv::Mat& gray) {
                 continue;
             cv::Vec4f line;
             cv::fitLine(pts, line, cv::DIST_L2, 0, .01, .01);
+            // The stroke distribution of one short word is not a baseline.
+            if (!light && r.width < gray.cols * .16)
+                line = {1, 0, 0, 0};
             if (std::abs(line[1]) > .13 * std::abs(line[0]))
                 continue;
             result.push_back({r, light, line[1] / line[0]});
@@ -161,8 +165,33 @@ void recoverLines(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& a
             }
         if (!region.light && covered > r.area() * .14)
             continue;
-        if (!region.light && r.width < gray.cols * .16)
+        if (!region.light && r.width < gray.cols * .16) {
+            if (covered || r.height < .022 * gray.rows || r.height > .07 * gray.rows ||
+                r.y > .9 * gray.rows || r.x > .4 * gray.cols || out.retries + 2 > retryLimit - 3)
+                continue;
+            bool occupied = false;
+            for (const auto& line : out.blocks)
+                for (const auto& word : line.words)
+                    occupied |= !(r & box(word)).empty();
+            if (occupied)
+                continue;
+            ++out.retries;
+            auto plain = readRegion(api, gray, region, false);
+            if (plain.words.size() != 1 || confidence(plain) < 90 || extent(plain).width < .85 * r.width)
+                continue;
+            const auto& text = plain.words.front().text;
+            if (std::count_if(text.begin(), text.end(), [](unsigned char c) {
+                    return std::isalpha(c) || c == 0xd0 || c == 0xd1;
+                }) < 4)
+                continue;
+            ++out.retries;
+            auto alt = readRegion(api, gray, region, true);
+            if (alt.words.size() == 1 && confidence(alt) >= 90 && alt.words.front().text == text) {
+                out.blocks.push_back(std::move(plain));
+                out.decisions.push_back("uncovered caption confirmed at two contrasts");
+            }
             continue;
+        }
         if (region.light && r.width < gray.cols * .16 && covered > r.area() * .35)
             continue;
         ++out.retries;
@@ -276,13 +305,14 @@ void recoverPanelBody(OcrResult& out, const cv::Mat& gray, LocalModels& models) 
     out.blocks.insert(out.blocks.end(), extra.begin(), extra.end());
 }
 
+const std::string latinLookalikes = "ABCEHKMOPTX";
+const std::vector<std::string> lowerCyrillic = {"а", "в", "с", "е", "н", "к", "м", "о", "р", "т", "х"};
+
 // A short Latin token embedded between Cyrillic words can be a real acronym.
 // Re-read the whole line and accept only a visually equivalent alternative
 // backed by the same surrounding words, never transliterate the OCR output.
 void retryMixedScript(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAPI& api) {
     auto cyrillic = [](const std::string& s) { return s.find_first_of("\xd0\xd1") != std::string::npos; };
-    const std::string latin = "ABCEHKMOPTX";
-    const std::vector<std::string> similar = {"а", "в", "с", "е", "н", "к", "м", "о", "р", "т", "х"};
     for (auto& line : out.blocks) {
         if (out.retries >= retryLimit)
             return;
@@ -293,7 +323,7 @@ void retryMixedScript(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAP
             auto& w = words[i];
             if (w.kind != WordKind::Text || !cyrillic(words[i - 1].text) || !cyrillic(words[i + 1].text))
                 continue;
-            const auto count = w.text.find_first_not_of(latin);
+            const auto count = w.text.find_first_not_of(latinLookalikes);
             const size_t n = count == std::string::npos ? w.text.size() : count;
             if (n < 2 || n > 6 || w.text.find_first_not_of(",.!?;:", n) != std::string::npos)
                 continue;
@@ -308,7 +338,7 @@ void retryMixedScript(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAP
                 break;
             std::string shape;
             for (size_t k = 0; k < n; ++k)
-                shape += similar[latin.find(w.text[k])];
+                shape += lowerCyrillic[latinLookalikes.find(w.text[k])];
             if (candidate.text == shape + w.text.substr(n)) {
                 w = candidate;
                 out.decisions.push_back("mixed script: matching glyphs on line retry");
@@ -351,6 +381,27 @@ void checkText(OcrResult& out, const cv::Mat& gray, LocalModels& models) {
         if (!models.enabled())
             break;
         auto& words = line.words;
+        // At a line break there is no right-hand neighbour. Require two
+        // readings of the preceding word and the same lower-case homoglyphs.
+        if (!line.light && words.size() >= 2 && words.back().kind == WordKind::Text) {
+            auto& tail = words.back();
+            const auto& prev = words[words.size() - 2];
+            if (tail.text.size() >= 2 && tail.text.size() <= 4 &&
+                tail.text.find_first_not_of(latinLookalikes) == std::string::npos &&
+                prev.text.find_first_of("\xd0\xd1") != std::string::npos && prev.confidence >= 85 &&
+                tail.bounds.height <= prev.bounds.height) {
+                auto pair = box(prev) | box(tail);
+                auto first = models.read('H', gray(pad(pair, 5, gray.size())), "");
+                std::string shape;
+                for (char c : tail.text)
+                    shape += lowerCyrillic[latinLookalikes.find(c)];
+                if (first == prev.text + " " + shape &&
+                    first == models.read('H', gray(pad(pair, 10, gray.size())), "")) {
+                    tail.text = shape;
+                    tail.reason = "end-of-line script verified by neighbour";
+                }
+            }
+        }
         // A panel border may have merged with the first word. Re-read the
         // prefix at its neighbour's baseline, requiring the neighbour verbatim.
         if (!line.light && words.size() >= 2 && words[0].kind == WordKind::Text && words[0].confidence < 50 &&
@@ -565,7 +616,17 @@ void discardProjectionArtifacts(OcrResult& out, const cv::Mat& gray) {
                 return false;
             double low, high;
             cv::minMaxLoc(gray(r), &low, &high);
-            return low > 75 && high - low > 40 && high - low < 155;
+            if (low <= 75 || high - low <= 40 || high - low >= 155)
+                return false;
+            // Keep a faint label when separate letter bodies are visible.
+            cv::Mat components, stats, centers;
+            int count = cv::connectedComponentsWithStats(gray(r) < (low + high) / 2,
+                                                          components, stats, centers);
+            int bodies = 0;
+            for (int i = 1; i < count; ++i)
+                if (stats.at<int>(i, cv::CC_STAT_HEIGHT) >= .55 * r.height)
+                    ++bodies;
+            return bodies < 2;
         };
         const bool navigation = r.x > .63 * gray.cols && r.y > .95 * gray.rows &&
             r.width < .045 * gray.cols && r.height < .022 * gray.rows &&
@@ -573,7 +634,15 @@ void discardProjectionArtifacts(OcrResult& out, const cv::Mat& gray) {
             faintIcon();
         const bool rule = !line.light && confidence(line) < 42 && r.height < .018 * gray.rows &&
             cv::mean(gray(r))[0] < 105 && (r.width > 8 * r.height || r.height < .006 * gray.rows);
-        if (navigation || rule) {
+        // Some panel edges are reported as tiny text, even percentages.
+        // Confirm there is no visible ink before removing such a box.
+        bool flat = false;
+        if (words.size() == 1 && r.height < .006 * gray.rows && confidence(line) < 65) {
+            double low, high;
+            cv::minMaxLoc(gray(r), &low, &high);
+            flat = high < 135 && high - low < 24;
+        }
+        if (navigation || rule || flat) {
             words.clear();
             out.decisions.push_back(navigation ? "projection controls" : "thin panel border");
             continue;

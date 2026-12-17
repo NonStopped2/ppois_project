@@ -101,6 +101,9 @@ TEST(ImageProcessor, KeepsTextOutsideFilledPanels) {
         cv::putText(page, "Conclusion and references", {120, 945},
                     cv::FONT_HERSHEY_SIMPLEX, 1.5, {}, 3);
 
+        // An empty panel is already rejected by the density filter.
+        cv::putText(page, "Example slide content", {330, 440}, cv::FONT_HERSHEY_SIMPLEX,
+                    2.0, cv::Scalar::all(shade < 128 ? 255 : 0), 5);
         const auto image = ImageProcessor{}.process(page);
 
         EXPECT_FALSE(image.perspectiveCorrected);

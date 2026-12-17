@@ -161,6 +161,30 @@ std::optional<Corners> titledSlide(const cv::Mat& thumbnail, const cv::Mat& gray
     return std::nullopt;
 }
 
+// A nearly axis-aligned box on a white page can be a content panel.
+// Preserve the surrounding page if a band outside the box contains text.
+bool hasPageTextOutside(const cv::Mat& gray, const std::vector<cv::Point>& corners) {
+    const auto rect = cv::boundingRect(corners);
+    if (cv::contourArea(corners) < .96 * rect.area())
+        return false;
+    const int gap = std::max(3, gray.rows / 100);
+    auto textBand = [&](int top, int bottom) {
+        if (bottom - top < 2 * gap)
+            return false;
+        const auto band = gray.rowRange(top, bottom);
+        if (cv::countNonZero(band > 230) < .80 * band.total())
+            return false;
+        std::vector<std::vector<cv::Point>> glyphs;
+        cv::findContours(band < 155, glyphs, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        return std::count_if(glyphs.begin(), glyphs.end(), [&](const auto& glyph) {
+            const auto b = cv::boundingRect(glyph);
+            return b.height >= gap && b.width >= 2 && b.width <= 5 * b.height &&
+                   b.height < gray.rows / 8;
+        }) >= 4;
+    };
+    return textBand(0, rect.y - gap) || textBand(rect.br().y + gap, gray.rows);
+}
+
 std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
     const double scale = std::min(1.0, static_cast<double>(detectionLongEdge) /
                                        std::max(pixels.rows, pixels.cols));
@@ -218,7 +242,7 @@ std::optional<Corners> findSlideCorners(const cv::Mat& pixels) {
                 if (density < .001)
                     continue;
                 const double score=std::sqrt(area/imageArea)*std::min(density,.045);
-                if (score>bestScore) {
+                if (score > bestScore && !hasPageTextOutside(gray, polygon)) {
                     best=polygon;
                     bestScore=score;
                 }

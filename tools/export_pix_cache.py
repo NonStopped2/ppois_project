@@ -22,7 +22,7 @@ def subset(source, nodes, inputs, outputs, name):
     return model
 
 
-def export(path, output):
+def export(path, output, *, int8=False):
     expected = dict(line.split()[::-1] for line in
                     Path(__file__).with_name("pix.sha256").read_text().splitlines())
     if hashlib.sha256(path.read_bytes()).hexdigest() != expected["decoder_model.onnx"]:
@@ -72,13 +72,19 @@ def export(path, output):
     context = subset(model, projection, [model.graph.input[1]], cross, "encoder_kv")
     step = subset(model, token, inputs + cross, outputs, "one_token")
     output.mkdir(mode=0o700)
-    onnx.save(context, output / "context.onnx")
-    onnx.save(step, output / "step.onnx")
+    for graph, name in ((context, "context.onnx"), (step, "step.onnx")):
+        if int8:
+            from onnxruntime.quantization import QuantType, quantize_dynamic
+            quantize_dynamic(graph, str(output / name), weight_type=QuantType.QInt8,
+                             op_types_to_quantize=["MatMul"])
+        else:
+            onnx.save(graph, output / name)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("decoder", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--int8", action="store_true", help="Quantize decoder MatMul weights only")
     args = parser.parse_args()
-    export(args.decoder, args.output)
+    export(args.decoder, args.output, int8=args.int8)

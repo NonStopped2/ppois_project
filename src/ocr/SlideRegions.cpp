@@ -544,7 +544,8 @@ void readExpressions(OcrResult& out, const cv::Mat& gray, LocalModels* models, F
 
 // Read each line of a saturated panel separately. A title need not have
 // survived the first OCR pass. Never replace a panel with a partial reading.
-void recoverPanels(OcrResult& out, const cv::Mat& color, const cv::Mat& gray, LocalModels& models, bool detected) {
+void recoverPanels(OcrResult& out, const cv::Mat& color, const cv::Mat& gray, LocalModels& models,
+                   bool detected, bool checkSymbols) {
     cv::Mat hsv, mask;
     cv::cvtColor(color, hsv, cv::COLOR_BGR2HSV);
     cv::inRange(hsv, cv::Scalar(32, 78, 60), cv::Scalar(140, 255, 255), mask);
@@ -621,21 +622,33 @@ void recoverPanels(OcrResult& out, const cv::Mat& color, const cv::Mat& gray, Lo
             cv::Mat crop;
             cv::bitwise_not(flat(roi), crop);
             auto text = models.read('H', crop, "");
-            // A final Greek symbol can make an otherwise readable title fail
-            // the text alphabet check. Require independent confirmation of both parts.
-            if (text.empty() && detected && line == lines.back()) {
+            // The text recognizer can omit a trailing symbol even when
+            // it confidently reads every word. Check an isolated suffix
+            // against the inverted source and require a verified prefix.
+            if (checkSymbols && line == lines.back()) {
+                const int gap = std::max(4, line.height / 4);
                 for (int x = ink.br().x - line.height / 4; x > ink.x + 2 * line.height &&
-                     x > ink.br().x - 2 * line.height; --x) {
-                    const int gap = std::max(3, line.height / 6);
+                     x > ink.br().x - 3 * line.height; --x) {
                     if (cv::countNonZero(bright(cv::Rect(x - gap, ink.y, gap, ink.height))))
                         continue;
+                    auto suffix = cv::boundingRect(bright(cv::Rect(x, ink.y, ink.br().x - x, ink.height)));
+                    if (suffix.height < .54 * line.height || suffix.width < .25 * line.height)
+                        break;
                     const auto padded = expand(ink, line.height / 4, line.height * 3 / 8, flat.size());
                     cv::Mat letters;
                     cv::bitwise_not(flat(padded).colRange(0, x - padded.x - gap / 2), letters);
                     auto prefix = models.read('H', letters, "");
-                    if (!prefix.empty()) {
-                        auto symbol = models.read('F', crop.colRange(x - roi.x - gap, crop.cols), "");
-                        if (symbol == "δ" || symbol == "Δ" || symbol == "α" || symbol == "β" || symbol == "π")
+                    if (!prefix.empty() && (text.empty() || text == prefix)) {
+                        suffix += cv::Point(x, ink.y);
+                        cv::Mat glyph;
+                        // The projection threshold may discard the ascender of a
+                        // thin glyph. Keep a margin from the original grey band.
+                        int dy = suffix.height < .85 * line.height ? line.height / 3 : 5;
+                        cv::bitwise_not(flat(expand(suffix, 5, dy, flat.size())), glyph);
+                        auto symbol = models.read('F', glyph, "");
+                        if (symbol == "δ" || symbol == "Δ" || symbol == "α" || symbol == "β" || symbol == "π" ||
+                            ((symbol.rfind("Δ(", 0) == 0 || symbol.rfind("δ(", 0) == 0) &&
+                             symbol.back() == ')' && symbol.size() <= 8))
                             text = prefix + " " + symbol;
                     }
                     break;

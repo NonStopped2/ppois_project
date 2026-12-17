@@ -916,9 +916,9 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
         out.decisions.push_back(detected ? "MFD active" : "MFD unavailable: geometry retained");
     }
     if (models && models->enabled()) {
-        recoverPanels(out, page.pixels, gray, *models);
+        recoverPanels(out, page.pixels, gray, *models, false, detected.has_value());
         if (detected)
-            recoverPanels(out, page.pixels, gray, *models, true);
+            recoverPanels(out, page.pixels, gray, *models, true, true);
     }
     if (page.perspectiveCorrected)
         discardProjectionArtifacts(out, gray);

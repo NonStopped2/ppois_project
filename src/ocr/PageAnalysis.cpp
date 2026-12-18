@@ -865,14 +865,35 @@ void clean(OcrResult& out) {
             words.clear();
             continue;
         }
-        // A single panel edge before prose is not an absolute-value pair.
-        if (words.size() >= 3 && words.front().text == "|" &&
-            words.front().bounds.width * 4 < words.front().bounds.height &&
-            words[1].text.size() >= 6 && words[1].text.find_first_of("\xd0\xd1") != std::string::npos &&
-            std::none_of(words.begin() + 1, words.end(), [](const auto& w) {
-                return w.text.find('|') != std::string::npos;
-            }))
-            words.erase(words.begin());
+        // A single vertical stroke at a prose boundary may be the panel side.
+        // Leave matching bars, code and mathematical expressions alone.
+        if (words.size() >= 3 && (words.front().text == "|" || words.back().text == "|") &&
+            std::count_if(words.begin(), words.end(),
+                          [](const auto& w) { return w.text.find('|') != std::string::npos; }) == 1) {
+            const bool leading = words.front().text == "|";
+            const auto& bar = leading ? words.front() : words.back();
+            const auto& near = words[leading ? 1 : words.size() - 2];
+            if (bar.kind == WordKind::Text && near.kind == WordKind::Text && near.text.size() >= 6 &&
+                near.text.find_first_of("\xd0\xd1") != std::string::npos &&
+                (bar.bounds.width * 4 < bar.bounds.height ||
+                 (bar.confidence < 65 && bar.bounds.height < near.bounds.height * .6)))
+                words.erase(leading ? words.begin() : words.end() - 1);
+        }
+        // Short, very uncertain OCR fragments between a panel and its title.
+        // Require an implausibly wide single glyph and a compressed neighbour.
+        if (words.size() == 2 && confidence(line) < 20 && r.width < out.imageWidth * .12 &&
+            words.front().kind == WordKind::Text && words.back().kind == WordKind::Text &&
+            words.front().text.size() <= 2 && words.front().bounds.width > 4 * words.front().bounds.height &&
+            words.back().text.size() >= 4 && words.back().bounds.width < 1.6 * words.back().bounds.height &&
+            std::any_of(
+                out.blocks.begin(), out.blocks.end(),
+                [&](const auto& b) {
+                    return b.kind == BlockKind::Heading && extent(b).width > r.width * 2 &&
+                           std::abs(center(extent(b)) - center(r)) < 4 * r.height;
+                })) {
+            words.clear();
+            continue;
+        }
         if (words.size() > 2 && words.back().text == "|" &&
             words.back().bounds.width * 8 < words.back().bounds.height &&
             words[words.size() - 2].text.find_first_of(".,;:") != std::string::npos)
@@ -1036,6 +1057,24 @@ void protectInlineMath(OcrResult& out, const cv::Mat& gray, LocalModels* models)
                 confirmed += " " + w.text;
             }
     }
+    // A definition can contain only inline functions, possibly enclosed
+    // in another set of parentheses and separated by a conjunction.
+    auto functionShape = [](const std::string& token) {
+        const auto start = token.rfind("(", 0) == 0 ? 1u : 0u;
+        const auto left = token.find('(', start);
+        if (left == std::string::npos || left <= start || left > start + 3)
+            return false;
+        const auto right = token.find(')', left + 1);
+        return right != std::string::npos && right > left + 1 && right <= left + 5 &&
+               token.find_first_not_of(").,;:!?", right) == std::string::npos;
+    };
+    if (!math) {
+        for (const auto& line : out.blocks)
+            if (std::count_if(line.words.begin(), line.words.end(), [&](const auto& w) {
+                    return w.kind == WordKind::Text && w.confidence < 90 && functionShape(w.text);
+                }) >= 2)
+                math = true;
+    }
     if (!math)
         return;
     auto prose = [](const OcrWord& w) {
@@ -1047,20 +1086,21 @@ void protectInlineMath(OcrResult& out, const cv::Mat& gray, LocalModels* models)
         if (line.kind == BlockKind::DisplayMath || words.size() < 2 ||
             !std::any_of(words.begin(), words.end(), prose))
             continue;
-        for (size_t i = 1; i < words.size(); ++i) {
+        for (size_t i = 0; i < words.size(); ++i) {
             auto& w = words[i];
-            if (w.kind != WordKind::Text || !prose(words[i - 1]) || w.text.empty() || w.text.size() > 10 ||
-                !w.exponent.empty() || !w.suffix.empty())
+            if (w.kind != WordKind::Text || w.text.empty() || w.text.size() > 10 || !w.exponent.empty() ||
+                !w.suffix.empty())
                 continue;
             const auto r = box(w);
             if (r.empty() || (r & cv::Rect({}, gray.size())) != r || r.width > 5 * r.height)
                 continue;
             const auto t = w.text;
             const auto stem = t.substr(0, t.find_first_of(".,;:!?"));
-            const auto left = stem.find('(');
-            const bool function =
-                (w.confidence < 92 || stem.find_first_of("0123456789") != std::string::npos) && left >= 1 &&
-                left <= 2 && stem.back() == ')' && stem.size() > left + 2 && stem.size() <= left + 5;
+            const bool function = functionShape(t) && (w.confidence < 92 ||
+                                                       stem.find_first_of("0123456789") != std::string::npos);
+            if (!function && (!i || !prose(words[i - 1])))
+                continue;
+            const bool straySign = (stem == "©" || stem == "®" || stem == "&") && w.confidence < 80;
             const bool broken = !stem.empty() && stem.size() <= 2 && t.size() >= stem.size() + 2 &&
                                 t.find_first_not_of(".,;:", stem.size()) == std::string::npos &&
                                 t.substr(stem.size()) != "..." && w.confidence < 70;
@@ -1070,7 +1110,7 @@ void protectInlineMath(OcrResult& out, const cv::Mat& gray, LocalModels* models)
             const bool digits = !stem.empty() && stem.size() <= 2 &&
                                 stem.find_first_not_of("0123456789") == std::string::npos &&
                                 (stem == t || stem.size() + 1 == t.size());
-            if (!function && !broken && !fragment && !digits)
+            if (!function && !broken && !fragment && !digits && !straySign)
                 continue;
             cv::Mat crop = gray(pad(r, std::max(3, r.height / 9), gray.size())).clone();
             if (cv::mean(crop)[0] < 145)
@@ -1094,7 +1134,8 @@ void protectInlineMath(OcrResult& out, const cv::Mat& gray, LocalModels* models)
                 if (!accent && !small)
                     continue;
             }
-            if (function && models && models->enabled() && !confirmed.empty() && stem == t) {
+            if (function && models && models->enabled() && !confirmed.empty() && stem == t &&
+                std::count(t.begin(), t.end(), '(') == 1 && std::count(t.begin(), t.end(), ')') == 1) {
                 auto value = models->read('F', crop, "");
                 if (!value.empty() && value.find('(') != std::string::npos && value.back() == ')' &&
                     value.find_first_of("=<>0123456789") == std::string::npos &&
@@ -1307,6 +1348,37 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     if (page.perspectiveCorrected)
         checkTerminalDots(out, gray);
     orderBlocks(out.blocks, out.imageWidth);
+    // A wide crop containing just a continuous horizontal stroke below
+    // a verified equation is a separator. Never drop a fraction with ink
+    // on either side of the rule, or a standalone unresolved expression.
+    for (auto& line : out.blocks) {
+        if (line.kind != BlockKind::DisplayMath || line.words.size() != 1 ||
+            line.words.front().kind != WordKind::Review)
+            continue;
+        const auto r = extent(line) & cv::Rect({}, gray.size());
+        if (r.empty() || r.width < 10 * r.height)
+            continue;
+        cv::Mat mask;
+        cv::threshold(gray(r), mask, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+        cv::Mat rule;
+        cv::morphologyEx(mask, rule, cv::MORPH_OPEN,
+                         cv::getStructuringElement(cv::MORPH_RECT, {r.width * 3 / 4, 1}));
+        if (cv::countNonZero(rule) < .15 * r.area() || cv::countNonZero(mask & ~rule) > .04 * r.area())
+            continue;
+        if (std::any_of(out.blocks.begin(), out.blocks.end(), [&](const auto& other) {
+                if (other.kind != BlockKind::DisplayMath || other.words.empty() ||
+                    other.words.front().kind != WordKind::Formula)
+                    return false;
+                const auto b = extent(other);
+                const int gap = r.y - b.br().y;
+                return gap >= 0 && gap < b.height &&
+                       std::abs(r.x + r.width / 2 - b.x - b.width / 2) < b.height;
+            })) {
+            out.decisions.push_back("separator below equation");
+            line.words.clear();
+        }
+    }
+    prune(out.blocks);
     resolveDisplayRows(out, gray);
     protectInlineMath(out, gray, models);
     out.text.clear();

@@ -55,6 +55,20 @@ TEST(PageAnalysis, RemovesOnlyUnpairedPanelEdgeBeforeProse) {
     EXPECT_EQ(analyze({text}).blocks.front().words.front().text, "|");
 }
 
+TEST(PageAnalysis, PreservesUncertainNestedFunctionsWithoutDisplayEquations) {
+    cv::Mat page(700, 1400, CV_8UC3, cv::Scalar::all(255));
+    cv::putText(page, "(P(t)   Q(t))", {205, 126}, cv::FONT_HERSHEY_SIMPLEX, .9, cv::Scalar::all(0), 2);
+    auto text = OcrBlock{{word("Функции", 40, 100, 145), word("(P(7)", 200, 100, 80, 46),
+                          word("и", 282, 100, 15), word("Q(7)).", 302, 100, 125, 44)}};
+    auto result = analyze({text}, page);
+    const auto& ws = result.blocks.front().words;
+    ASSERT_EQ(ws.size(), 4u);
+    EXPECT_EQ(ws[1].kind, WordKind::Review);
+    EXPECT_EQ(ws[2].text, "и");
+    EXPECT_EQ(ws[3].kind, WordKind::Review);
+    EXPECT_TRUE(ws[3].cropIncludesSuffix);
+}
+
 TEST(PageAnalysis, DeferredEquationsRequireAdjacentMatchingRelations) {
     auto lhs = word("[?]", 120, 110, 340);
     lhs.kind = WordKind::Review;

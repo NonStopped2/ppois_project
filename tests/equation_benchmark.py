@@ -37,6 +37,21 @@ def pages(pdf, mode="-raw"):
             for i, m in enumerate(labels)]
 
 
+def math_runs(line):
+    """Keep short attached labels such as Eкин, but split on Russian prose."""
+    start = 0
+    for m in re.finditer(r"[А-Яа-яЁё]+|[;:]", line):
+        # A text layer may flatten a subscript onto the baseline. Require
+        # adjacency to the variable and retain every letter for comparison.
+        if (m.start() and re.fullmatch(r"[a-zA-Zα-ωΑ-Ω]", line[m.start()-1])
+                and re.fullmatch(r"[а-яё]{1,4}", m[0])
+                and m[0] not in {"при", "или", "и"}):
+            continue
+        yield line[start:m.start()]
+        start = m.end()
+    yield line[start:]
+
+
 def equations(text):
     """Extract maximal relations, never matching substrings inside a longer one."""
     # Keep both the condition and the alternative. An 'и' between separate
@@ -57,7 +72,7 @@ def equations(text):
         line = re.sub(r"(?<=\S)\s+(или|при)\s+", connector, line)
         if line.count("≠") >= 2:
             line = re.sub(r"\s+и\s+", "③", line)
-        for part in re.split(r"[А-Яа-яЁё]+|[;:]", line):
+        for part in math_runs(line):
             part = canonical(part.translate(str.maketrans({"①": "или", "②": "при", "③": "и"})))
             for candidate in re.split(r",(?=[a-zA-Zα-ωΑ-Ω][̂₀-₉ᵢₙₘₖ]*[=≠]−?[0-9])", part):
                 if any(c in RELATIONS for c in candidate):

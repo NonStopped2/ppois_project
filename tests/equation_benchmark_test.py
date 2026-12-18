@@ -26,6 +26,22 @@ class EquationAudit(unittest.TestCase):
         row = compare({"equations": ["z=u или v=q"]}, "z=uwnv=q")
         self.assertEqual(row["checks"][0]["status"], "unclassified")
 
+    def test_attached_cyrillic_labels_are_part_of_the_equation(self):
+        ref = {"equations": ["E=Eкин+Eпот", "σср=2"]}
+        row = compare(ref, "Итого E=Eкин+Eпот.\nДалее σср = 2")
+        self.assertEqual([x["status"] for x in row["checks"]], ["exact", "exact"])
+        self.assertFalse(row["unmatched_output"])
+
+    def test_labels_never_hide_mismatches_or_join_prose(self):
+        for text in ("E=Eпот+Eкин", "E=E+E", "E=Eкин+Eпот+q", "E=Eкин+Eпoт"):
+            row = compare({"equations": ["E=Eкин+Eпот"]}, text)
+            self.assertEqual(row["checks"][0]["status"], "unclassified")
+        self.assertEqual(equations("R=Qмакс"), ["R=Qмакс"])
+        self.assertEqual(equations("R=Qмакс2"), ["R=Qмакс2"])
+        self.assertEqual(equations("R=Q для t=2"), ["R=Q", "t=2"])
+        self.assertEqual(equations("Для x при n=3"), ["n=3"])
+        self.assertEqual(equations("u=Q при n=3"), ["u=Qприn=3"])
+
     def test_audit_cannot_promote_a_miss(self):
         with self.assertRaises(ValueError):
             compare({"equations": ["y=1"]}, "y=2", {"1": "exact"})

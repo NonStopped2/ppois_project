@@ -14,6 +14,22 @@ worker = runpy.run_path(str(script))
 
 
 class WorkerTests(unittest.TestCase):
+    def test_lowered_word_requires_independent_ink_and_precise_decimals(self):
+        value = r"\sigma(\hat{t}_3)=\sigma+\sigma_{\mathrm{abc}}=0,5+|6,2-6,1|=0,6"
+        hint = "s(t) = s + sab = 0,5 + |6,2-6,1| = 0,6"
+        vote = worker["consensus"]
+        sample = Image.new("L", (960, 60), 255)
+        self.assertFalse(vote([value]*2, hint, sample, pix_count=2))
+        with patch.dict(vote.__globals__, {"read_lowered_label": Mock(return_value="сум")}):
+            self.assertEqual(vote([value]*2, hint, sample, pix_count=2),
+                             "σ(t̂₃)=σ+σсум=0,5+|6,2−6,1|=0,6")
+            self.assertFalse(vote([value, value.replace("_3", "_4")], hint, sample, pix_count=2))
+            self.assertFalse(vote([value]*2, hint.replace("6,2", "6,3"), sample, pix_count=2))
+            for bad in (value.replace("0,6", "0,7"), value.replace("abc", "a1"),
+                        value.replace("abc", r"\input{a}"), value.replace("+|", "-|")):
+                self.assertFalse(vote([bad]*2, hint, sample, pix_count=2))
+            self.assertFalse(vote([value]*2, hint, sample))
+
     def test_compound_exponents_preserve_signs_and_parentheses(self):
         parse = worker["expression"]
         self.assertEqual(parse(r"q=7^{-4+2}"), "q=7⁻⁴⁺²")

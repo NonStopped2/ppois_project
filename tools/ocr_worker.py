@@ -801,7 +801,137 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
     return value
 
 
+def local_token(gray, language, mode, alphabet=""):
+    """Read one isolated glyph group from the original pixels."""
+    if not gray.size or min(gray.shape) < 3 or gray.shape[1] > 12 * gray.shape[0]:
+        return ""
+    sample = cv2.resize(gray, (round(60 * gray.shape[1] / gray.shape[0]), 60),
+                        interpolation=cv2.INTER_CUBIC)
+    sample = cv2.copyMakeBorder(sample, 15, 15, 15, 15, cv2.BORDER_CONSTANT, value=int(gray.max()))
+    binary = ROOT.parent / "tesseract"
+    args = [str(binary) if binary.is_file() else "tesseract", "stdin", "stdout",
+            "--psm", mode, "-l", language]
+    if alphabet:
+        args += ["-c", "tessedit_char_whitelist=" + alphabet]
+    try:
+        proc = subprocess.run(args, input=cv2.imencode(".png", sample)[1].tobytes(),
+                              capture_output=True, check=True, timeout=4)
+        return proc.stdout.decode("utf-8").strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return ""
+
+
+def ink_columns(ink):
+    return np.flatnonzero(np.diff(np.r_[0, ink.any(axis=0), 0])).reshape(-1, 2).tolist()
+
+
+def read_lowered_label(crop, index, result):
+    """Locate a lowered word by the repeated base on either side of a plus."""
+    gray = np.asarray(crop.convert("L"))
+    ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    spans = ink_columns(ink)
+    def glyph(left, right):
+        x, y, w, h = cv2.boundingRect(ink[:, left:right])
+        return gray[y:y+h, left+x:left+x+w]
+    equals = []
+    for i, (l, r) in enumerate(spans):
+        bars = ink_columns(ink[:, l:r].T)
+        if (len(bars) == 2 and r-l > .25*crop.height and
+                all(b-a < .25*(r-l) and ink[a:b,l:r].mean() > .52 for a,b in bars)):
+            equals.append(i)
+    if len(equals) == 3 and equals[0] == 4:
+        # A soft bridge can connect a subscript to its base. Split only if
+        # the darker cores separate cleanly, then read the original pixels.
+        a, b = spans[2]
+        roi = gray[:, a:b]
+        level = cv2.threshold(roi, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[0]
+        cores = ink_columns(roi <= level - .18 * (level - roi.min()))
+        if len(cores) == 2:
+            cut = a + (cores[0][1] + cores[1][0]) // 2
+            spans[2:3] = [(a, cut), (cut, b)]
+            equals = [i+1 for i in equals]
+    if len(equals) != 3 or equals[0] != 5 or equals[1] < 9:
+        return ""
+    # The digit must be visibly lower than the preceding variable.
+    l, r = spans[3]
+    _, y, _, h = cv2.boundingRect(ink[:, l:r])
+    if y < .38*crop.height or y+h < .66*crop.height or h > .50*crop.height:
+        return ""
+    if local_token(glyph(l, r), "eng", "8", "0123456789") != index:
+        return ""
+    a, b = spans[6]
+    c = spans[8][0]
+    end = spans[equals[1]][0]
+    base = glyph(a, b)
+    if c+b-a >= end:
+        return ""
+    repeated = glyph(c, c+b-a)
+    if (min(base.shape) < 10 or abs(repeated.shape[0]-base.shape[0]) > base.shape[0]*.2 or
+            cv2.matchTemplate(cv2.resize(repeated, base.shape[::-1]), base,
+                              cv2.TM_CCOEFF_NORMED)[0, 0] < .72):
+        return ""
+    left = c+b-a
+    _, top, _, height = cv2.boundingRect(ink[:, left:end])
+    if top < .4*crop.height or not .2*crop.height < height < .5*crop.height:
+        return ""
+    patch = glyph(left, end)
+    label = local_token(patch, "rus", "7")
+    if not re.fullmatch("[а-яё]{2,4}", label) or label != local_token(patch, "rus", "8"):
+        return ""
+    tail = glyph(spans[equals[-1]][1], crop.width)
+    if normalize(local_token(tail, "eng", "8", "0123456789.,")) != normalize(result):
+        return ""
+    return label
+
+
+def labelled_error(readings, context, crop):
+    """Two math views must agree except for an unsupported text subscript.
+
+    The short word is recovered independently. Arithmetic only vetoes an
+    inconsistent prediction, never supplies a missing digit or operator.
+    """
+    from decimal import Decimal, localcontext
+    if crop is None or len(readings) != 2 or not all(r"\mathrm" in s for s in readings):
+        return ""
+    candidates = []
+    for raw in readings:
+        body, n = re.subn(r"_\{\\mathrm\{(?:[a-zA-Z]{2,4}|\{[a-zA-Z]{2,4}\})\}\}(?==)",
+                          "", "".join(raw.split()))
+        if n != 1:
+            return ""
+        end = re.search(r"(?:\{\\mathrm\{;\}\}|;)$", body)
+        parsed = expression(body[:end.start()] if end else body, context)
+        candidates.append(parsed + ";" if parsed and end else parsed)
+    value, alternate = candidates
+    if not value or normalize(value) != normalize(alternate):
+        return ""
+    dec = r"([0-9]{1,10}[.,][0-9]{1,10})"
+    match = re.fullmatch(r"([α-ωΑ-Ω])\([a-zA-Z]̂([₀-₉])\)=\1\+\1=" +
+                         dec+r"\+\|"+dec+"−"+dec+r"\|="+dec+"[.;,]?", value)
+    if not match:
+        return ""
+    numbers = list(map(normalize, match.groups()[2:]))
+    hints = list(map(normalize, re.findall(dec, context)))
+    if len(hints) != 4 or hints[:3] != numbers[:3]:
+        return ""
+    if hints[3] != numbers[3] and hints[3] != numbers[3][:-1]:
+        return ""
+    with localcontext() as ctx:
+        ctx.prec = 48
+        a, b, c, d = (Decimal(v.replace(",", ".")) for v in numbers)
+        if a + abs(b-c) != d:
+            return ""
+    label = read_lowered_label(crop, str("₀₁₂₃₄₅₆₇₈₉".index(match[2])), numbers[3])
+    if not label:
+        return ""
+    return value.replace("+"+match[1]+"=", "+"+match[1]+label+"=")
+
+
 def consensus(readings, context, crop=None, *, pix_count=0):
+    if pix_count == 2 and len(readings) == 2:
+        labelled = labelled_error(readings, context, crop)
+        if labelled:
+            return labelled
     groups = {}
     parse_context = context
     if (pix_count == 2 and len(readings) >= 2 and all(r"\frac" in v and

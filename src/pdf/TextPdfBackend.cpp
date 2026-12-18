@@ -218,11 +218,27 @@ class PageWriter {
     }
 
     void paragraph(const std::string& text, bool heading = false, bool bullet = false,
-                   PangoAttrList* attrs = nullptr, bool display = false, bool itemTitle = false) {
+                   PangoAttrList* attrs = nullptr, bool display = false, bool itemTitle = false,
+                   bool singleFormula = false) {
         const double size = heading ? titleSize : display ? equationSize : bodySize;
         const double indent = bullet ? 18 : 0;
         prepare(text, size, heading || itemTitle, display ? 30 : indent);
         pango_layout_set_attributes(layout_.get(), attrs);
+        // A break at a thin space can strand the result or split an
+        // absolute value. Fit one searchable expression if it remains
+        // readable. Keep normal wrapping for very long expressions.
+        if (singleFormula && pango_layout_get_line_count(layout_.get()) > 1) {
+            for (double smaller = size - 1; smaller >= 14; --smaller) {
+                prepare(text, smaller, false, 30);
+                pango_layout_set_attributes(layout_.get(), attrs);
+                if (pango_layout_get_line_count(layout_.get()) == 1)
+                    break;
+                if (smaller == 14) {
+                    prepare(text, size, false, 30);
+                    pango_layout_set_attributes(layout_.get(), attrs);
+                }
+            }
+        }
         // Page headers reuse layout_, so keep the wrapped lines alive across page
         // breaks.
         std::unique_ptr<PangoLayout, decltype(&g_object_unref)> body(pango_layout_copy(layout_.get()),
@@ -487,6 +503,27 @@ class PageWriter {
                 text += term;
                 if (notes_ && w.kind == WordKind::Formula) {
                     style(pango_attr_family_new("DejaVu Serif"), mathStart);
+                    // The worker verifies short Cyrillic labels attached to a
+                    // Greek symbol. Keep the letters in the searchable layer.
+                    const char* begin = text.c_str();
+                    for (auto p = begin + mathStart; *p; p = g_utf8_next_char(p)) {
+                        if (g_unichar_get_script(g_utf8_get_char(p)) != G_UNICODE_SCRIPT_GREEK)
+                            continue;
+                        const char* label = g_utf8_next_char(p);
+                        auto end = label;
+                        while (*end && g_unichar_get_script(g_utf8_get_char(end)) == G_UNICODE_SCRIPT_CYRILLIC &&
+                               g_unichar_islower(g_utf8_get_char(end)))
+                            end = g_utf8_next_char(end);
+                        auto letters = g_utf8_strlen(label, end - label);
+                        if (letters < 2 || letters > 4)
+                            continue;
+                        for (auto attr : {pango_attr_rise_new(-.22 * size * PANGO_SCALE),
+                                          pango_attr_scale_new(.72)}) {
+                            attr->start_index = label - begin;
+                            attr->end_index = end - begin;
+                            pango_attr_list_insert(attrs.get(), attr);
+                        }
+                    }
                     // Italicise Latin variables, keeping operators and numerals upright.
                     for (size_t j = mathStart; j < text.size(); ++j) {
                         if (text[j] >= 'a' && text[j] <= 'z' &&
@@ -524,7 +561,8 @@ class PageWriter {
             color->end_index = b.words.front().text.size();
             pango_attr_list_insert(attrs.get(), color);
         }
-        paragraph(text, heading, bullet, attrs.get(), display, numbered);
+        paragraph(text, heading, bullet, attrs.get(), display, numbered,
+                  display && b.words.size() == 1 && b.words.front().kind == WordKind::Formula);
     }
 
     void finish() {

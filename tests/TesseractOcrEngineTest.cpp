@@ -1,3 +1,6 @@
+#include "pdf/TextPdfBackend.h"
+#include <fstream>
+#include <iterator>
 #include "ocr/TesseractOcrEngine.h"
 #include "storage/FileStorage.h"
 
@@ -50,4 +53,24 @@ TEST(TesseractOcrEngine, ReportsWordsAndTheirBoundsThroughInterface) {
 
 TEST(TesseractOcrEngine, RejectsPartialLanguageInitialization) {
     EXPECT_THROW(TesseractOcrEngine("eng+lecture2pdf-test-missing"), std::runtime_error);
+}
+
+TEST(TesseractOcrEngine, WritesVerifiedLetterSubscriptsWithoutRasterFallback) {
+    struct Labelled final : IOcrEngine {
+        OcrResult recognize(const std::filesystem::path&) override {
+            OcrWord token{"σ(t̂₃)=σ+σсум=0,05+|126,21458−126,2|=0,06458.", {120, 110, 710, 55}, 96, WordKind::Formula};
+            token.reason = "formula OCR agreement";
+            return {"structured", {}, 1024, 600, {{{token}, BlockKind::DisplayMath}}};
+        }
+    } engine;
+    Document d;
+    d.addPage("sample");
+    FileStorage storage;
+    const auto path = storage.newPath(".pdf");
+    TextPdfBackend(engine, TextPdfBackend::Layout::Notes).write(d, path);
+    std::ifstream input(path, std::ios::binary);
+    std::string bytes{std::istreambuf_iterator<char>(input), {}};
+    EXPECT_EQ(bytes.substr(0, 4), "%PDF");
+    EXPECT_NE(bytes.find("/ToUnicode"), std::string::npos);
+    EXPECT_EQ(bytes.find("/Subtype /Image"), std::string::npos);
 }

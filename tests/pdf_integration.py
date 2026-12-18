@@ -65,6 +65,20 @@ def main():
             assert_page_text(panel, page, "Lecture title", "Example slide content",
                              "Conclusion and references")
 
+        # A slide remains self-contained even when the previous slide has the same title.
+        from PIL import ImageDraw, ImageFont
+        banner = Image.new("RGB", (1800, 1000), "white")
+        draw = ImageDraw.Draw(banner)
+        draw.rectangle((0, 0, 1799, 155), fill="#243964")
+        font = ImageFont.truetype(args.font, 55)
+        title = "Основные свойства числовых последовательностей"
+        draw.text((100, 42), title, font=font, fill="white")
+        draw.text((100, 440), "Пример решения задачи", font=font, fill="black")
+        banner.save(root / "banner.png")
+        repeated = str(root / "repeated.pdf")
+        run(binary, "--notes", repeated, *[str(root / "banner.png")] * 2)
+        assert " ".join(run("pdftotext", repeated, "-").split()).count(title) == 2
+
         transparent = str(root / "transparent.pdf")
         run(binary, transparent, str(root / "slide-transparent.png"))
         assert_page_text(transparent, 1, "Пример лекции")

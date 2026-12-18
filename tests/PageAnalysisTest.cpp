@@ -29,6 +29,32 @@ OcrResult analyze(std::vector<OcrBlock> blocks,
     return out;
 }
 
+TEST(PageAnalysis, ProtectsAmbiguousNotationButKeepsCountsAndAcronyms) {
+    cv::Mat page(700, 1400, CV_8UC3, cv::Scalar::all(255));
+    cv::putText(page, "B(v)", {205, 126}, cv::FONT_HERSHEY_SIMPLEX, .9, cv::Scalar::all(0), 2);
+    auto equation = word("v=b+c", 200, 400, 180);
+    equation.kind = WordKind::Formula;
+    auto text = OcrBlock{{word("Функция", 40, 100, 145), word("B(v)", 200, 100, 80, 46),
+                          word("имеет", 300, 100, 120), word("7", 440, 100, 15),
+                          word("значений", 480, 100, 160), word("API.", 660, 100, 70)}};
+    auto result = analyze({text, {{equation}, BlockKind::DisplayMath}}, page);
+    const auto& ws = result.blocks.front().words;
+    ASSERT_EQ(ws.size(), 6u);
+    EXPECT_EQ(ws[1].kind, WordKind::Review);
+    EXPECT_FALSE(cv::imdecode(ws[1].crop, cv::IMREAD_GRAYSCALE).empty());
+    EXPECT_EQ(ws[3].text, "7");
+    EXPECT_EQ(ws.back().text, "API.");
+    EXPECT_EQ(analyze({text}, page).blocks.front().words[1].text, "B(v)");
+}
+
+TEST(PageAnalysis, RemovesOnlyUnpairedPanelEdgeBeforeProse) {
+    auto bar = word("|", 40, 100, 4);
+    auto text = OcrBlock{{bar, word("Первый", 70, 100, 120), word("абзац", 210, 100, 100)}};
+    EXPECT_EQ(analyze({text}).blocks.front().words.front().text, "Первый");
+    text.words.push_back(word("|", 330, 100, 4));
+    EXPECT_EQ(analyze({text}).blocks.front().words.front().text, "|");
+}
+
 TEST(PageAnalysis, DeferredEquationsRequireAdjacentMatchingRelations) {
     auto lhs = word("[?]", 120, 110, 340);
     lhs.kind = WordKind::Review;

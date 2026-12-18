@@ -865,6 +865,14 @@ void clean(OcrResult& out) {
             words.clear();
             continue;
         }
+        // A single panel edge before prose is not an absolute-value pair.
+        if (words.size() >= 3 && words.front().text == "|" &&
+            words.front().bounds.width * 4 < words.front().bounds.height &&
+            words[1].text.size() >= 6 && words[1].text.find_first_of("\xd0\xd1") != std::string::npos &&
+            std::none_of(words.begin() + 1, words.end(), [](const auto& w) {
+                return w.text.find('|') != std::string::npos;
+            }))
+            words.erase(words.begin());
         if (words.size() > 2 && words.back().text == "|" &&
             words.back().bounds.width * 8 < words.back().bounds.height &&
             words[words.size() - 2].text.find_first_of(".,;:") != std::string::npos)
@@ -1012,6 +1020,104 @@ void orderBlocks(std::vector<OcrBlock>& blocks, int width) {
             blocks.erase(blocks.begin() + i);
         } else
             ++i;
+    }
+}
+
+// Treat short ambiguous tokens as images only when the page itself contains
+// mathematical notation. Never infer a variable from a similar-looking digit.
+void protectInlineMath(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
+    std::string confirmed;
+    bool math = false;
+    for (const auto& line : out.blocks) {
+        math |= line.kind == BlockKind::DisplayMath;
+        for (const auto& w : line.words)
+            if (w.kind == WordKind::Formula) {
+                math = true;
+                confirmed += " " + w.text;
+            }
+    }
+    if (!math)
+        return;
+    auto prose = [](const OcrWord& w) {
+        return w.kind == WordKind::Text && w.text.size() >= 6 &&
+               w.text.find_first_of("\xd0\xd1") != std::string::npos;
+    };
+    for (auto& line : out.blocks) {
+        auto& words = line.words;
+        if (line.kind == BlockKind::DisplayMath || words.size() < 2 ||
+            !std::any_of(words.begin(), words.end(), prose))
+            continue;
+        for (size_t i = 1; i < words.size(); ++i) {
+            auto& w = words[i];
+            if (w.kind != WordKind::Text || !prose(words[i - 1]) || w.text.empty() || w.text.size() > 10 ||
+                !w.exponent.empty() || !w.suffix.empty())
+                continue;
+            const auto r = box(w);
+            if (r.empty() || (r & cv::Rect({}, gray.size())) != r || r.width > 5 * r.height)
+                continue;
+            const auto t = w.text;
+            const auto stem = t.substr(0, t.find_first_of(".,;:!?"));
+            const auto left = stem.find('(');
+            const bool function =
+                (w.confidence < 92 || stem.find_first_of("0123456789") != std::string::npos) && left >= 1 &&
+                left <= 2 && stem.back() == ')' && stem.size() > left + 2 && stem.size() <= left + 5;
+            const bool broken = !stem.empty() && stem.size() <= 2 && t.size() >= stem.size() + 2 &&
+                                t.find_first_not_of(".,;:", stem.size()) == std::string::npos &&
+                                t.substr(stem.size()) != "..." && w.confidence < 70;
+            const bool fragment = i + 1 == words.size() && stem.size() <= 3 && !stem.empty() &&
+                                  stem.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == std::string::npos &&
+                                  w.confidence < 65 && t.size() > stem.size();
+            const bool digits = !stem.empty() && stem.size() <= 2 &&
+                                stem.find_first_not_of("0123456789") == std::string::npos &&
+                                (stem == t || stem.size() + 1 == t.size());
+            if (!function && !broken && !fragment && !digits)
+                continue;
+            cv::Mat crop = gray(pad(r, std::max(3, r.height / 9), gray.size())).clone();
+            if (cv::mean(crop)[0] < 145)
+                cv::bitwise_not(crop, crop);
+            cv::Mat ink;
+            cv::threshold(crop, ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+            if (cv::countNonZero(ink) < .02 * ink.total())
+                continue;
+            if (digits) {
+                // A detached accent or a glyph at lower-case height contradicts
+                // a full-height digit. Do not mask ordinary counts or decimals.
+                auto prev = box(words[i - 1]);
+                bool accent = false;
+                for (int y = ink.rows / 5; y < ink.rows / 2; ++y)
+                    if (!cv::countNonZero(ink.row(y)) &&
+                        cv::countNonZero(ink.rowRange(0, y)) > .025 * ink.total() &&
+                        cv::countNonZero(ink.rowRange(y, ink.rows)) > .08 * ink.total())
+                        accent = true;
+                const bool small = r.height <= prev.height * 1.08 && r.width >= .76 * r.height &&
+                                   r.width <= 1.24 * r.height && w.confidence < 94;
+                if (!accent && !small)
+                    continue;
+            }
+            if (function && models && models->enabled() && !confirmed.empty() && stem == t) {
+                auto value = models->read('F', crop, "");
+                if (!value.empty() && value.find('(') != std::string::npos && value.back() == ')' &&
+                    value.find_first_of("=<>0123456789") == std::string::npos &&
+                    confirmed.find(value) != std::string::npos) {
+                    w.text = value;
+                    w.kind = WordKind::Formula;
+                    w.reason = "inline function confirmed in equation and crop";
+                    continue;
+                }
+            }
+            // Preserve antialiasing while removing the projector tint.
+            cv::normalize(crop, crop, 0, 255, cv::NORM_MINMAX);
+            if (!cv::imencode(".png", crop, w.crop))
+                continue;
+            w.kind = WordKind::Review;
+            w.text = "[?]";
+            w.compactCrop = true;
+            w.reason = "ambiguous inline notation";
+            if (!broken && t.size() > stem.size()) {
+                w.suffix = t.substr(stem.size());
+                w.cropIncludesSuffix = true;
+            }
+        }
     }
 }
 
@@ -1202,6 +1308,7 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
         checkTerminalDots(out, gray);
     orderBlocks(out.blocks, out.imageWidth);
     resolveDisplayRows(out, gray);
+    protectInlineMath(out, gray, models);
     out.text.clear();
     for (auto& l : out.blocks) {
         if (models && models->enabled() && l.kind == BlockKind::DisplayMath && l.words.size() == 1 &&

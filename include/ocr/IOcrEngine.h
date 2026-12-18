@@ -30,6 +30,7 @@ struct OcrWord {
     bool subscript = false;
     // Not output text. Held only until the next display row has been read.
     std::string pendingContinuation{};
+    bool compactCrop = false; // A single inline symbol uses the surrounding text height.
 };
 
 struct OcrBlock {

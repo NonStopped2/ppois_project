@@ -466,7 +466,7 @@ class PageWriter {
                 text += fractionPair && i == 1 ? '\n' : ' ';
             if (w.kind == WordKind::Review) {
                 auto* shape = notes_ && !w.crop.empty()
-                                  ? reviewShape(w.crop, conditions ? size * .72 : size, display && !conditions)
+                                  ? reviewShape(w.crop, conditions || w.compactCrop ? size * .72 : size, display && !conditions)
                                   : nullptr;
                 if (shape) {
                     const auto start = text.size();
@@ -591,9 +591,7 @@ void TextPdfBackend::write(const Document& document, const std::filesystem::path
     PageWriter writer(outputPdf, notes);
     bool hasText = false;
     std::size_t number = 0;
-    std::string previousTitle;
     for (const auto& slide : document.slides()) {
-        auto lastTitle = std::exchange(previousTitle, {});
         auto result = ocr_.recognize(slide.imagePath());
         writer.startSlide(++number, result.blocks);
         if (result.text.find_first_not_of(" \t\r\n\f") == std::string::npos) {
@@ -603,25 +601,9 @@ void TextPdfBackend::write(const Document& document, const std::filesystem::path
         hasText = true;
         if (!result.blocks.empty()) {
             auto& blocks = result.blocks;
-            if (notes && blocks.front().kind == BlockKind::Heading)
-                previousTitle = blockText(blocks.front());
-            // A dark banner can lose its leading number on just one frame.
-            // Suppress a repeat only for a long exact suffix with no new number.
-            if (notes && lastTitle.size() > 55 && blocks.size() > 1) {
-                auto title = blockText(blocks.front());
-                auto after = title.find(' ');
-                if (title == lastTitle ||
-                    (after < 16 && !title.empty() && title.find_first_of("0123456789") == std::string::npos &&
-                     blocks.front().words.front().confidence < 55 && title.size() - after > 45 &&
-                     lastTitle.size() >= title.size() - after &&
-                     lastTitle.compare(lastTitle.size() - (title.size() - after), title.size() - after, title,
-                                       after) == 0))
-                    previousTitle = lastTitle;
-            }
             for (size_t i = 0; i < blocks.size(); ++i) {
                 auto& b = blocks[i];
-                if (b.words.empty() ||
-                    (i == 0 && blocks.size() > 1 && !lastTitle.empty() && previousTitle == lastTitle))
+                if (b.words.empty())
                     continue;
                 while (notes && (b.kind == BlockKind::Body || b.kind == BlockKind::Item) &&
                        i + 1 < blocks.size() && blocks[i + 1].kind == BlockKind::Body &&

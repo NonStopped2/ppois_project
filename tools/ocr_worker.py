@@ -52,6 +52,8 @@ def expression(value, context=""):
     """Parse only supported TeX structures. Return safe Unicode or abstain."""
     if not value or len(value) > 1024 or any(c in value for c in "⟦⟧∕①②③"):
         return ""
+    if re.search(r"\.\s*\\(?:quad|qquad)\s*[a-zA-Z]\s*$", value):
+        return ""
     value = value.replace(r"\%", "%")
     value = re.sub(r"\\(?:dots|ldots|cdots)(?![A-Za-z])", "…", value)
     # Accept a font switch on one variable, never a word, command or group.
@@ -73,9 +75,20 @@ def expression(value, context=""):
         value = cell[1]
     value = re.sub(r"\\([A-Za-z]+)", lambda m: SYMBOLS.get(m[1], m[0]), value)
     value = "".join(value.split()).replace("-", "−")
-    # Only remove redundant groups around a single hatted variable.
-    value = re.sub(r"\{(\\(?:wide)?hat\{[a-zA-Z]\})\}", r"\1", value)
     value = re.sub(r"\\(?:wide)?hat\{([a-zA-Z])\}", r"\1" + "\u0302", value)
+    # Extra grouping on a hatted variable is common in fraction arguments.
+    # Do not consume the argument braces of a fraction.
+    value = re.sub(r"\\(?:bigg?|Bigg?)[lr](?=[|()])", "", value)
+    value = re.sub(r"(?<=[|(+−=·])\{([a-zA-Z]̂)\}(?=[|()+−=·])", r"\1", value)
+    # Some decoders wrap the decimal comma in an extra font group.
+    value = re.sub(r"(?<=\d)(?:\{\\mathrm\{,\}\}|\\mathrm\{\{,\}\})(?=\d)", ",", value)
+    # Keep explicit grouping in a sum or difference of signed exponents.
+    exponent = str.maketrans("0123456789−+()", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺⁽⁾")
+    value = re.sub(r"\^\{(−?[0-9]{1,3}[+−](?:[0-9]{1,3}|\(−[0-9]{1,3}\)))\}",
+                   lambda m: m[1].translate(exponent), value)
+    value = re.sub(r"\^\{−([0-9]{1,3})\}", lambda m: "⁻"+m[1].translate(SUP), value)
+    value = re.sub(r"\\mathrm\{([,.;])\}", r"\1", value)
+    value = re.sub(r"_\{([xy])̂\}", lambda m: "_" + m[1] + "̂", value)
     for symbol, table in [("_", SUB), ("^", SUP)]:
         value = re.sub(re.escape(symbol) + r"(?:\{([0-9]{1,3})\}|([0-9]))",
                        lambda m: (m[1] or m[2]).translate(table), value)
@@ -84,9 +97,13 @@ def expression(value, context=""):
     indices = str.maketrans("inmkxy+-−", "ᵢₙₘₖₓᵧ₊₋₋")
     value = re.sub(r"_(?:\{([inmkxy](?:[+−][0-9]{1,3})?)\}|([inmkxy]))",
                    lambda m: (m[1] or m[2]).translate(indices).translate(SUB), value)
+    value = re.sub(r"_\{−([inmkxy])\}", lambda m: "₋"+m[1].translate(indices), value)
     letters = dict(zip("inmkxy", "ⁱⁿᵐᵏˣʸ"))
+    # Keep both the exponent and its offset in the superscript.
+    value = re.sub(r"\^\{([inmkxy]?)−([inmkxy]|[0-9]{1,3})\}",
+                   lambda m: letters.get(m[1], "") + "⁻" + letters.get(m[2], m[2].translate(SUP)), value)
     value = re.sub(r"\^(?:\{([inmkxy])\}|([inmkxy]))", lambda m: letters[m[1] or m[2]], value)
-    atom = r"[a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋₊ᵢₙₘₖₓᵧ⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,|=±×·+−≤≥<>≈≠/]"
+    atom = r"[a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋₊ᵢₙₘₖₓᵧ⁻⁺⁽⁾⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,;|=±×·+−≤≥<>≈≠/]"
     def balanced(part):
         stack = []
         previous = ""
@@ -114,6 +131,9 @@ def expression(value, context=""):
         return "⟦" + m[1] + "∕" + m[2] + "⟧"
     value = re.sub(r"\\(?:d|t)?frac\{(" + atom + r"+)\}\{(" + atom + r"+)\}", fraction, value)
     value = re.sub(r"\{(⟦[^⟦⟧]+⟧)\}", r"\1", value)
+    # Preserve the braces of a single hatted numerator or denominator
+    # until all fraction arguments have been parsed.
+    value = re.sub(r"\{([a-zA-Z]̂)\}", r"\1", value)
     if not re.fullmatch("(?:" + atom + "|[⟦⟧∕①②③])+", value) or not balanced(value):
         return ""
     if not re.search(r"[a-zA-Z0-9αβγδΔπθελσ∞]", value):
@@ -126,6 +146,8 @@ def expression(value, context=""):
             return ""
     if re.search(r"[a-zA-Z]{4,}", value) or len(value) > 240:
         return ""
+    if ";" in value and any("=" not in part for part in value.split(";")):
+        return ""
     parts = re.split("[①②③]", value)
     if len(parts) > 1 and any(not part or not re.search(r"[=<>≤≥≠]", part) for part in parts):
         return ""
@@ -137,6 +159,10 @@ def expression(value, context=""):
 def numeric_tail(value):
     """True/False for an explicit arithmetic equality, None for symbolic math."""
     from decimal import Decimal, localcontext
+    power = re.search(r"(?:^|=)10⁻([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})=([0-9]+[.,][0-9]+)\.?$", value)
+    if power:
+        exponent = int(power[1].translate(str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")))
+        return Decimal(power[2].replace(",", ".")) == Decimal(1).scaleb(-exponent)
     m = re.search(r"(?:^|=)([0-9.,+−·×]+)=([0-9]+(?:[.,][0-9]+)?)\.?$", value)
     if not m:
         return None
@@ -257,9 +283,15 @@ def verified_symbols(value, context, crop, independent):
     # A missing zero in a simple comparison needs both decoders. Do not
     # override a different number, a sign or a contradictory inequality.
     condition = re.fullmatch(r"[a-zA-Z]̂?([<>])0[.,]?", value)
+    hatted_condition = False
     if condition:
         opposite = ">" if condition[1] == "<" else "<"
-        if not independent or re.search(r"[0-9+−=≤≥-]", context) or opposite in context:
+        # A digit-like italic variable must have a separate circumflex
+        # and a non-numeric body. The relation and RHS must match the hint.
+        hatted_condition = ("̂" in value and re.fullmatch(
+            r"\s*[\w]\s*" + condition[1] + r"\s*0[.,]?\s*", context) is not None)
+        if not hatted_condition and (not independent or re.search(r"[0-9+−=≤≥-]", context)
+                                     or opposite in context):
             return False
     else:
         # Match every integer immediately inside parentheses, in order.
@@ -268,6 +300,11 @@ def verified_symbols(value, context, crop, independent):
         if not anchors or len(anchors) != len(re.findall(r"[01]", value)):
             return False
         hints = re.findall(r"\(\s*(\d+)\s*([+−±-]?)", context.replace("-", "−"))
+        if (independent and anchors == ["±"] and hints[:1] == [("1", "+")]
+                and count_plus_minus(crop) == 1 and not re.search(r"\d{2,}", context)):
+            # An OCR plus may lack the lower stroke. Still validate every
+            # glyph position, the literal one and the lower stroke below.
+            hints = [("1", "±")]
         if len(hints) != len(anchors) or any(
                 n != "1" or (op != sign and not (sign == "±" and not op and independent))
                 for (n, op), sign in zip(hints, anchors)):
@@ -283,7 +320,15 @@ def verified_symbols(value, context, crop, independent):
     # Group vertically stacked strokes (hats, relations) by x overlap.
     # Touching symbols, clipping or unaccounted marks veto the override.
     spans = []
-    for x, y, w, h, area in sorted(cv2.connectedComponentsWithStats(mask)[2][1:].tolist()):
+    components = sorted(cv2.connectedComponentsWithStats(mask)[2][1:].tolist())
+    for x, y, w, h, area in components:
+        # Ignore a speck enclosed in the box of a real stroke. Never
+        # erase a detached decimal point or a small exponent in a gap.
+        if area <= 2 and any(u < x and x+w < u+a and v < y and y+h < v+b
+                             for u,v,a,b,_ in components):
+            continue
+        if h == 1 and (y == 0 or y == crop.height-1) and not mask[1 if y == 0 else -2].any():
+            continue
         if min(x, y, crop.width-x-w, crop.height-y-h) <= 0 or area < 3:
             return False
         if spans and x < spans[-1][1]:
@@ -293,6 +338,25 @@ def verified_symbols(value, context, crop, independent):
     symbols = value.replace("̂", "")
     if len(spans) != len(symbols):
         return False
+    if hatted_condition:
+        left, right = spans[0]
+        body = mask[:, left:right]
+        _, yy, ww, hh = cv2.boundingRect(body)
+        glyph = body[yy:yy+hh]
+        gaps = np.flatnonzero(~glyph.any(axis=1))
+        if not len(gaps) or gaps[0] < .12*hh or gaps[-1] > .45*hh:
+            return False
+        top = cv2.resize(glyph[:gaps[0]].astype("float32"), (9, 6), interpolation=cv2.INTER_AREA)
+        if (top[:3, 3:6].mean() < .35 or top[3:, :3].mean() < .2 or top[3:, 6:].mean() < .2
+                or top[:2, :2].mean() > .25 or top[:2, -2:].mean() > .25):
+            return False
+        # Without another engine, only a clear diagonal crossing is reliable.
+        if not independent:
+            base = cv2.resize(glyph[gaps[-1]+1:].astype("float32"), (5,5), interpolation=cv2.INTER_AREA)
+            if (value[0] != "x" or base[2,2] < .55 or max(base[2,0], base[2,4]) > .3 or
+                    min(base[0,3:].max(), base[4,:2].max()) < .5 or
+                    min(base[:2,:2].sum(), base[3:,3:].sum()) < .35):
+                return False
     if not condition and not independent:
         # Without the other engine, require repeated symbolic operands
         # of matching shape. Different digits cannot serve as two copies.
@@ -339,10 +403,341 @@ def verified_symbols(value, context, crop, independent):
     return True
 
 
+def without_pointer(crop):
+    """Remove a hollow arrow only above an equals sign or beyond a wide gap."""
+    if crop.width < 3*crop.height or crop.height < 40:
+        return crop
+    gray = np.asarray(crop.convert("L"))
+    mask = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    stats = cv2.connectedComponentsWithStats(mask)[2][1:].tolist()
+    for x, y, w, h, area in stats:
+        if (not 15 <= h <= min(44, crop.height*.45) or not .48*h < w < .78*h
+                or not .33*w*h < area < .7*w*h or min(x, y, crop.width-x-w, crop.height-y-h) < 2):
+            continue
+        arrow = mask[y:y+h, x:x+w]
+        # Upright left edge, diagonal top, hollow centre and a short stem.
+        if (arrow[:3*h//4, :w//3].mean(0).max() < .75 or arrow[:h//4, 2*w//3:].any()
+                or arrow[h//2:2*h//3, w//3:2*w//3].mean() > .36
+                or not arrow[-h//6:, w//2:].any() or arrow[-2:, :w//4].sum() > 1):
+            continue
+        bars = [(v,a) for u,v,a,b,_ in stats if y+h < v < y+h*2 and
+                1.6*w < a < 3*w and a > 4*b and u < x and x+w < u+a]
+        over_equals = len(bars) == 2 and abs(bars[0][1]-bars[1][1]) < .2*w
+        detached = x > .8*crop.width and not mask[:, x+w:].any() and not mask[:, x-3*h:x].any()
+        if (not over_equals and not detached) or mask[y-1:y+h+1, x-1:x+w+1].sum() != area:
+            continue
+        clean = gray.copy()
+        clean[y:y+h, x:x+w] = np.median(gray[y-2:y, x:x+w])
+        return Image.fromarray(clean)
+    return crop
+
+
+def percent_ending(crop):
+    """Check both rings and the slash, excluding a real additional subscript."""
+    if crop is None:
+        return False
+    tail = np.asarray(crop.convert("L"))[:, -crop.height:]
+    ink = cv2.threshold(tail, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    bodies = sorted(b for b in cv2.connectedComponentsWithStats(ink)[2][1:].tolist()
+                    if b[3] > .13*crop.height)
+    if len(bodies) < 2:
+        return False
+    (x,y,w,h,_), (u,v,a,b,_) = bodies[-2:]
+    if not (.3*crop.height < h < .7*crop.height and .55*h < w < h and
+            x+.45*w < u < x+w and y+.35*h < v < y+.7*h and
+            .35*h < b < .7*h and abs(v+b-y-h) < .15*h):
+        return False
+    roi = ink[y:max(y+h,v+b), x:u+a]
+    contours, hierarchy = cv2.findContours(roi, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    holes = [cv2.boundingRect(c) for i,c in enumerate(contours)
+             if hierarchy[0,i,3] >= 0 and cv2.contourArea(c) > .015*w*h]
+    return (len(holes) == 2 and any(l < .4*w and t < .3*h for l,t,_,_ in holes) and
+            any(l > .5*w and t > .4*h for l,t,_,_ in holes) and
+            all(roi[j, max(0, int((1-j/h)*w)-4):int((1-j/h)*w)+6].any()
+                for j in range(h//4, 3*h//4)))
+
+
+def edge_inequality(crop, right=False, *, location=False):
+    """Read an isolated angle with a separate lower stroke at a display edge."""
+    if crop is None or crop.height < 30:
+        return ""
+    gray = np.asarray(crop.convert("L"))
+    width = min(crop.width, crop.height)
+    edge = gray[:, -width:] if right else gray[:, :width]
+    mask = cv2.threshold(edge, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    bodies = [(i, *b) for i, b in enumerate(stats.tolist()) if i and b[4] >= 12]
+    if len(bodies) < 2:
+        return ""
+    for i, x, y, w, h, _ in bodies:
+        if (min(x, y, width-x-w, crop.height-y-h) <= 0 or h < 14
+                or not .72*h <= w <= 1.4*h or not .12*crop.height < h < .70*crop.height):
+            continue
+        if any((u > x+w if right else u+a < x) for _, u, _, a, _, _ in bodies):
+            continue
+        angle = labels[y:y+h, x:x+w] == i
+        # Both ends of the angle must be opposite its vertex.
+        def center(band):
+            cols = np.nonzero(band)[1]
+            return cols.mean()/w if len(cols) else .5
+        top, mid, bottom = center(angle[:h//5]), center(angle[2*h//5:3*h//5]), center(angle[-(h//5):])
+        left = mid < .28 and min(top, bottom) > .67
+        if not left and not (mid > .72 and max(top, bottom) < .33):
+            continue
+        for j, u, v, a, b, _ in bodies:
+            if (abs(u-x) > .12*w or abs(a-w) > .15*w or not .65*h < v-y < 1.45*h
+                    or not .06*h < b < .72*h or v+b <= y+h or v+b >= crop.height):
+                continue
+            bar = labels[v:v+b, u:u+a] == j
+            if not np.all(bar.any(axis=0)):
+                continue
+            # A slanted lower stroke runs parallel to the lower arm.
+            if b > .28*h:
+                ys, xs = np.nonzero(bar)
+                slope = np.corrcoef(xs, ys)[0, 1]
+                if not (slope > .75 if left else slope < -.75):
+                    continue
+            sign = "≤" if left else "≥"
+            if location:
+                start = min(x, u)
+                # Refuse to cut through another stroke, e.g. a fraction bar.
+                if start < 2 or mask[:, start-2:start].any():
+                    return ""
+                return sign, start + (crop.width - width if right else 0)
+            return sign
+    return ""
+
+
+def single_equals(crop):
+    """Distinguish two parallel strokes from a separate fraction bar."""
+    ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    bars = [(x, y, w, h) for x,y,w,h,_ in cv2.connectedComponentsWithStats(ink)[2][1:]
+            if w > 4*h and w > .15*crop.height]
+    return len(bars) == 3 and sum(
+        abs(x-u) < .1*w and abs(w-a) < .12*w and .12*w < v-y < .5*w
+        for x,y,w,_ in bars for u,v,a,_ in bars) == 1
+
+
+def verified_pm_assignment(value, context, crop):
+    """A plus-minus bottom stroke can be counted as an extra equals sign."""
+    if (crop is None or not re.fullmatch(r"([a-zA-Z])=\1̂±[Α-Ωa-zA-Z][.,]?", value)
+            or not re.fullmatch(r"[\s=—−-]*==[\s=—−-]*[А-ЯA-Z]{1,3}\s*[.,]?\s*", context)
+            or count_plus_minus(crop) != 1):
+        return False
+    ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    bars = [(x, y, w) for x, y, w, h, _ in cv2.connectedComponentsWithStats(ink)[2][1:]
+            if w > 4*h and w > .3*crop.height]
+    return (len(bars) == 2 and abs(bars[0][0]-bars[1][0]) <= 2
+            and abs(bars[0][2]-bars[1][2]) <= 3 and bars[0][0] < crop.width/2)
+
+
+def visible_ones(value, crop):
+    """Count isolated, full-sized printed ones with a stem and a foot."""
+    if crop is None or not value.count("1"):
+        return False
+    ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    matches = []
+    for x, y, w, h, _ in cv2.connectedComponentsWithStats(ink)[2][1:]:
+        if h < max(18, crop.height*.19) or not .35*h < w < .65*h:
+            continue
+        patch = ink[y:y+h, x:x+w]
+        if (patch.mean(0).max() > .9 and patch[-h//5:].mean(1).max() > .8
+                and patch[:h//4].mean(1).max() > .35):
+            matches.append(h)
+    return len(matches) == value.count("1") and matches and max(matches) < 1.15*min(matches)
+
+
+def repeated_denominator(value, crop):
+    """Check that the same variable really repeats under each fraction bar."""
+    denominators = re.findall(r"∕([^⟧]*)⟧", value)
+    if not denominators or not re.fullmatch(r"[a-zA-Z]̂", denominators[0]):
+        return False
+    token = denominators[0]
+    if any(not d.startswith(token) for d in denominators) or value.count(token) < 4:
+        return False
+    ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    stats = sorted(cv2.connectedComponentsWithStats(ink)[2][1:].tolist())
+    h = crop.height
+    bars = [(x, y, w) for x, y, w, b, _ in stats if .4*h < y < .55*h and w > 5*b and w > .18*h
+            and any(x <= u < x+w and v > y+b and height > .13*h for u,v,_,height,_ in stats)]
+    if len(bars) != len(denominators):
+        return False
+    left, top, width = bars[0]
+    glyphs = [(x,y,w,b) for x,y,w,b,_ in stats if .12*h < b < .28*h and .5*b < w < 1.4*b]
+    first = [g for g in glyphs if left <= g[0] < left+width and g[1] > top]
+    if len(first) != 1:
+        return False
+    def shape(g):
+        x, y, w, b = g
+        return cv2.resize(ink[y:y+b, x:x+w], (28, 32))
+    ref = shape(first[0])
+    matches = [(x,y) for x,y,w,b in glyphs if abs(b-first[0][3]) <= 3 and
+               cv2.matchTemplate(shape((x,y,w,b)), ref, cv2.TM_CCOEFF_NORMED)[0,0] >= .78]
+    return len(matches) == value.count(token) and all(
+        sum(x <= u < x+w and v > y for u,v in matches) == d.count(token)
+        for (x,y,w),d in zip(bars, denominators))
+
+
+def verified_tens(value, context, crop, independent=False):
+    """Match printed powers of ten to aligned 1 and 0 components."""
+    if crop is None or not re.search(r"10[ⁱⁿᵐᵏˣʸ⁻]", value):
+        return False
+    series, _, constraint = value.partition("≠")
+    if constraint and (constraint.rstrip(".,") != "0" or not re.search(r"0[,.]?\s*$", context)):
+        return False
+    if (any(t not in ("10", "1") for t in re.findall("[0-9]+", series))
+            or re.search(r"\d{2,}", context.replace("10", ""))):
+        return False
+    ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    stats = sorted(b for b in cv2.connectedComponentsWithStats(ink)[2][1:].tolist()
+                   if b[3] >= max(18, crop.height*.18))
+    tens = 0
+    for (x,y,w,h,_), (u,v,a,b,_) in zip(stats, stats[1:]):
+        if (abs(h-b) > .12*h or abs(y-v) > .1*h
+                or not .28*h < w < .6*h or not .46*h < a < .78*h or not 0 <= u-x-w < .25*h):
+            continue
+        one = ink[y:y+h, x:x+w] > 0
+        if one.mean(0).max() < .89 or one[-h//5:].mean(1).max() < .70:
+            continue
+        contours, _ = cv2.findContours(ink[v:v+b, u:u+a], cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if len(contours) == 2 and min(map(cv2.contourArea, contours)) > .2*a*b:
+            tens += 1
+    if tens != value.count("10"):
+        return False
+    # In a long series, require the same base at every term and no other
+    # full-size numbers. A single power also needs its visible numerator.
+    if tens >= 3:
+        return not re.search("[0-9]", series.replace("10", "")) and "…" in series
+    if (tens == 1 and independent and re.findall(r"[0-9]+", value) == ["10"]
+            and any(sign in context and sign in value for sign in "<>≤≥=")
+            and re.search(r"\b10\b", context)):
+        return True
+    if tens != 1 or "⟦1∕" not in value or value.count("1") != 2 or not visible_ones(value, crop):
+        return False
+    if re.search(r"\b10\b", context):
+        return True
+    # When prose OCR loses the base, corroborate the numerator's
+    # position above the fraction bar and reject conflicting digits.
+    if re.search("[2-9]", context) or value.count("⟦") != 1:
+        return False
+    bars = [(x,y,w) for x,y,w,h,_ in cv2.connectedComponentsWithStats(ink)[2][1:]
+            if w > 6*h and w > .25*crop.height and .35*crop.height < y < .65*crop.height]
+    return (len(bars) == 1 and any(x <= u and u+a <= x+w and v+b < y and .25*b < a < .6*b
+                                   for x,y,w in bars for u,v,a,b,_ in stats))
+
+
+def confirmed_literals(value, context, crop, independent):
+    if verified_tens(value, context, crop, independent):
+        return True
+    if re.findall("[0-9]+", value) != ["1"] * value.count("1"):
+        return False
+    # A wrapped derivation must also pass the next-line check in C++.
+    if (value.endswith(("≤", "≥")) and value.count("⟦") >= 2 and value.count("=") >= 2
+            and value.count("1") == 1 and value.count("(1+") == 1
+            and re.search(r"\(\s*1\s*\+", context) and not re.search(r"\d{2}", context)
+            and edge_inequality(crop, True) == value[-1]):
+        return visible_ones(value, crop) and repeated_denominator(value, crop)
+    # OCR can read an opening absolute-value bar followed by 1 as 11.
+    # Require both engines, matching signed terms and all the individual feet.
+    if (independent and value.count("1") >= 3 and value.count("=") == 1
+            and "=|1" in value and value.count("|") >= 6 and "̂" in value):
+        hint = context.translate(str.maketrans("-—–", "−−−"))
+        hint = re.sub(r"=\s*11(?=\s*[+−])", "=|1", hint)
+        if (anchored_integers(value, hint) or
+                (re.findall(r"(?<!\d)(\d+)\s*([+−])", hint) == re.findall(r"(\d+)([+−])", value)
+                 and re.search(r"=\s*\|1[ ]*[+−]", hint)
+                 and not re.search(r"\d{2}", hint))):
+            return visible_ones(value, crop)
+    return False
+
+
+def checked_percentage(value, context, crop):
+    """Check a numerical percentage against the printed precision and prose OCR.
+
+    Two paired views are required by the caller. A predicted subscript
+    on a percent sign is ambiguous unless its diagonal reaches the end
+    of the glyph and no separate trailing digit is visible.
+    """
+    from decimal import Decimal, localcontext
+    if crop is None or value.count("%") != 2 or "≈" not in value:
+        return ""
+    clean = value.replace("%₀", "%")
+    parts = re.fullmatch(
+        r"[α-ωΑ-Ωa-zA-Z][₀-₉]*=⟦([0-9]{1,4})∕([0-9]{1,4})⟧·10"
+        r"([⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺⁽⁾]+)·100%≈([0-9]+[.,][0-9]+)%[.,]?", clean)
+    if not parts or not int(parts[2]):
+        return ""
+    exp = parts[3].translate(str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺⁽⁾", "0123456789-+()"))
+    powers = re.fullmatch(r"(-?[0-9]{1,2})(?:([-+])(?:([0-9]{1,2})|\((-[0-9]{1,2})\)))?", exp)
+    if not powers:
+        return ""
+    power = int(powers[1]) + (-1 if powers[2] == "-" else 1) * int(powers[3] or powers[4] or 0)
+    hints = re.findall(r"(?<![0-9.,])([0-9]+(?:[.,][0-9]+)?)\s*%", context)
+    if list(map(normalize, hints)) != ["100", normalize(parts[4])]:
+        return ""
+    result = Decimal(parts[4].replace(",", "."))
+    with localcontext() as ctx:
+        ctx.prec = 256
+        actual = (Decimal(parts[1])/Decimal(parts[2])).scaleb(power+2)
+        if result <= 0 or abs(actual-result) > Decimal("0.5").scaleb(result.as_tuple().exponent):
+            return ""
+    ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    shapes = cv2.connectedComponentsWithStats(ink)[2][1:]
+    slashes = []
+    for x,y,w,h,_ in shapes:
+        if not (.22*crop.height < h < .6*crop.height and .6*h < w < .85*h):
+            continue
+        band = ink[y:y+h, x:x+w]
+        # The central slash must cross the white space between the rings.
+        if all(band[j, max(0, round((1-j/h)*w)-4):round((1-j/h)*w)+5].any()
+               for j in range(h//4, 3*h//4)):
+            slashes.append((x,w,h))
+    if len(slashes) != 2:
+        return ""
+    x,w,h = max(slashes)
+    if crop.width-(x+w) > .4*h or any(u >= x+w and b > .25*h for u,v,a,b,_ in shapes):
+        return ""
+    return clean
+
+
 def validate(value, context, votes, crop, *, independent=False, fraction_checked=False, paired=False):
     if not value or re.search(r"[0-9][a-zA-Z]{2}", value):
         return ""
-    if (value.startswith(("×", "·", "/")) or context.count("=") > value.count("=")
+    if paired and "≈" in value and value.count("%") == 2:
+        return checked_percentage(value, context, crop)
+    if (paired and re.search(r"·\d+%₀[.,]?$", value) and
+            re.search(r"\d+\s*%[.,]?\s*$", context) and percent_ending(crop)):
+        # OCR often reports the centred dot as a dash. Accept only if the
+        # product has an isolated dot, not a dash, before the final number.
+        expected = re.search(r"(\d+)\s*%[.,]?\s*$", context)[1]
+        left, eq, right = context.partition("=")
+        if (eq and value.count("=") == 1 and "⟦" in value and "̂" in value
+                and re.fullmatch(r"\s*[\w(]{1,3}\s*[-·.]\s*"+expected+r"\s*%[.,]?\s*", right)
+                and re.fullmatch(r"\s*\w\(\w\)\s*", left)
+                and re.findall(r"\d+", value) == [expected]):
+            mask = cv2.threshold(np.asarray(crop.convert("L")), 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+            components = sorted(cv2.connectedComponentsWithStats(mask)[2][1:].tolist())
+            for x,y,w,h,area in components:
+                if (.5*crop.width < x < .8*crop.width and .36*crop.height < y < .52*crop.height
+                        and .06*crop.height < h < .16*crop.height and .75*h < w < 1.4*h
+                        and area > .5*w*h and not mask[:, x-3:x].any() and not mask[:, x+w:x+w+3].any()):
+                    return value[:-2] + value[-1] if value.endswith(("₀.", "₀,")) else value[:-1]
+    if value.startswith(("<⟦", ">⟦", "≤⟦", "≥⟦")):
+        sign = edge_inequality(crop)
+        if sign:
+            if (value[0] in "<≤") != (sign == "≤"):
+                return ""
+            value = sign + value[1:]
+    # Two equations separated by a word can be decoded as a spurious
+    # product. Route ambiguous joins to the layout splitter or image fallback.
+    if value.count("=") > 1 and re.search(r"⟧[a-zA-Z]{2,}[α-ωΑ-Ω]", value):
+        return ""
+    if (context.count("=") > value.count("=") and
+            not (independent and verified_pm_assignment(value, context, crop)) and
+            not (paired and value.count("=") == 1 and "⟦" in value and
+                 verified_tens(value, context, crop) and single_equals(crop))):
+        return ""
+    if (value.startswith(("×", "·", "/"))
             or re.search(r"[+×·=]{2}", value)):
         return ""
     exact = numeric_tail(value)
@@ -382,7 +777,8 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
     elif re.search("[0-9]", value):
         digits = re.findall("[0-9]+", value)
         if digits != re.findall("[0-9]+", context) and not fraction_checked and not (
-                paired and verified_symbols(value, context, crop, independent)):
+                paired and (verified_symbols(value, context, crop, independent) or
+                            confirmed_literals(value, context, crop, independent))):
             # In noisy absolute values OCR can turn variables into digits.
             # Only trust repeated integer terms anchored by the same
             # following operator. Never drop a conflicting literal.
@@ -407,8 +803,14 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
 
 def consensus(readings, context, crop=None, *, pix_count=0):
     groups = {}
+    parse_context = context
+    if (pix_count == 2 and len(readings) >= 2 and all(r"\frac" in v and
+            re.search(r"\\(?:le|ge)(?:q(?:slant)?)?\s*$", v) for v in readings[:2])):
+        edge = edge_inequality(crop, True)
+        if edge and not re.search("[<>≤≥]", context):
+            parse_context += "<" if edge == "≤" else ">"
     for raw in readings:
-        value = expression(raw, context)
+        value = expression(raw, parse_context)
         if value:
             groups.setdefault(normalize(value), []).append(value)
     if not groups:
@@ -417,9 +819,9 @@ def consensus(readings, context, crop=None, *, pix_count=0):
     if len(winner) < 2 or sum(len(g) == len(winner) for g in groups.values()) > 1:
         return ""
     paired = (pix_count == 2 and len(readings) >= 2 and
-              all(normalize(expression(v, context)) == normalize(winner[0])
+              all(normalize(expression(v, parse_context)) == normalize(winner[0])
                   for v in readings[:2]))
-    other = expression(readings[-1], context) if paired and len(readings) > 2 else ""
+    other = expression(readings[-1], parse_context) if paired and len(readings) > 2 else ""
     independent = paired and normalize(other) == normalize(winner[0])
     checked = (paired and len(readings) > 2 and not context.strip() and re.search("[0-9]", winner[0])
                and terminal_fraction(winner[0], other, crop))
@@ -749,7 +1151,40 @@ class Reader:
                 return accepted
         return ""
 
+    def continuation(self, crop, hint, deadline):
+        """Retry an open derivation without the geometrically verified relation.
+
+        Both views must agree on the entire body. The caller in SlideRegions
+        also requires the same relation at the start of the following row.
+        """
+        edge = edge_inequality(crop, True, location=True)
+        if not edge or crop.width < 2 * crop.height:
+            return ""
+        sign, start = edge
+        if start < .7 * crop.width or hint.rstrip().endswith(">" if sign == "≤" else "<"):
+            return ""
+        body = crop.crop((0, 0, start, crop.height))
+        clean = clean_crop(body)
+        alternate = scaled(deskew(clean))
+        if clean.size == alternate.size:
+            return ""
+        # The omitted relation sometimes makes the decoder add terminal
+        # punctuation. Remove only a terminal token after a closed expression
+        # and a verified blank gap; never discard an operand.
+        readings = []
+        for view in (clean, alternate):
+            raw = self.pix_pass(view, 16, deadline)
+            raw = re.sub(r"(?<=[|)}])(?:\s|\\[,! ])*(?:=|\\?\.)\s*$", "", raw)
+            readings.append(raw)
+        value = consensus(readings, hint, body, pix_count=2)
+        if (not value or "=" not in value or value.endswith((".", ",", "=", "≤", "≥"))
+                or not any(c in value for c in "|⟦()")):
+            return ""
+        return value + sign
+
     def formula(self, crop, hint, discover=False):
+        if discover:
+            crop = without_pointer(crop)
         expected = canonical(hint)
         if not discover and not expected:
             return ""
@@ -782,6 +1217,12 @@ class Reader:
                         accepted = consensus(readings, hint, crop, pix_count=2)
                         if accepted:
                             return accepted
+            # Preserve a directly confirmed expression. If the edge was
+            # decoded as a spurious suffix, read the isolated body instead.
+            if readings and edge_inequality(crop, True):
+                continued = self.continuation(crop, hint, retry_deadline)
+                if continued:
+                    return continued
         if retry_deadline is not None and time.monotonic() >= retry_deadline:
             return ""
         pix_count = len(readings)
@@ -879,9 +1320,31 @@ class Reader:
                     and re.fullmatch(r"[\w .,–—:?!()\-]{4,160}", text)):
                 return text
             return ""
+        if ")" in context and context.count(",") >= 2 and kept:
+            # Fused final item in a parenthesized list. The caller repeats
+            # this with a different margin before accepting any change.
+            pair = enumeration_pair(context, "".join(c for c, _ in kept))
+            if pair and min(p for c, p in kept if c.strip()) >= .70:
+                return pair
         if not kept or min((p for c, p in kept if c.strip()), default=0) < .88:
             return ""
         return propose(context, "".join(c for c, _ in kept))
+
+
+def enumeration_pair(context, result):
+    old, new = context.split(), result.split()
+    if len(new) != len(old) + 2 or not re.search("[а-яё]{3,}", context):
+        return ""
+    for i, token in enumerate(old):
+        if (not re.fullmatch(r"[0-9А-Я][.и][0-9]?[0-9]\)[.,;:]?", token)
+                or not re.search(r"\([0-9](?:, [0-9])+,?$", " ".join(old[:i]))
+                or new[:i] != old[:i] or new[i+3:] != old[i+1:]):
+            continue
+        a, conj, b = new[i:i+3]
+        if (conj == "и" and re.fullmatch("[0-9]", a) and re.fullmatch(r"[0-9]\)[.,;:]?", b)
+                and token.endswith(b) and (token[0] == a or not token[0].isdigit())):
+            return f"pair {i} {a} {b}"
+    return ""
 
 
 def propose(context, result):
@@ -902,6 +1365,10 @@ def propose(context, result):
     if (re.fullmatch("[a-z]", a) and b == "и" and re.search("[а-яё]{3,}", context)
             and re.search(r"\(\d+(?:,\s*\d+){2,}$", " ".join(old[:i]))
             and i + 1 < len(old) and re.fullmatch(r"\d+\)[.,;:]?", old[i+1])):
+        return f"{i} {b}"
+    if (0 < i < len(old)-1 and re.fullmatch(r"\d[а-яё]{4,}", a)
+            and re.fullmatch("[а-яё]", b[:1]) and a[1:] == b[1:]
+            and all(re.search("[а-яё]{3,}", old[j]) for j in (i-1, i+1))):
         return f"{i} {b}"
     if len(a) < 4 or len(a) != len(b) or not a.isalpha() or not b.isalpha():
         return ""

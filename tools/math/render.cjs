@@ -14,7 +14,7 @@ function tex(input) {
     const parts = input.split(/ (или|при|и) /u);
     if (parts.length > 1)
         return parts.map((p,i)=>i%2 ? '\\quad\\text{'+p+'}\\quad ' : tex(p)).join('');
-    if (/[^a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋₊ᵢₙₘₖₓᵧ⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,|=±×·+−≤≥<>≈≠/⟦⟧∕]/u.test(input))
+    if (/[^a-zA-Z0-9αβγδΔπθελσ∞̂₀-₉₋₊ᵢₙₘₖₓᵧ⁻⁺⁽⁾⁰¹²³⁴⁵⁶⁷⁸⁹ⁱⁿᵐᵏˣʸ%…().,;|=±×·+−≤≥<>≈≠/⟦⟧∕]/u.test(input))
         throw Error('unsupported formula');
     const commands = {α:'alpha', β:'beta', γ:'gamma', δ:'delta', Δ:'Delta', π:'pi',
         θ:'theta', ε:'epsilon', λ:'lambda', σ:'sigma', '∞':'infty', '±':'pm', '×':'times',
@@ -23,14 +23,19 @@ function tex(input) {
         .replace(/(\d),(?=\d)/g,'$1{,}').replace(/[αβγδΔπθελσ∞±×·≤≥≈≠]/gu, c=>'\\'+commands[c]+' ');
     const sub = '₀₁₂₃₄₅₆₇₈₉₋₊ᵢₙₘₖₓᵧ';
     const exponents = {'ⁱ':'i','ⁿ':'n','ᵐ':'m','ᵏ':'k','ˣ':'x','ʸ':'y'};
-    value = value.replace(/[₀-₉₋₊ᵢₙₘₖₓᵧ]+/gu, s =>
+    value = value.replace(/([ₓᵧ])̂/gu, (_, x) => '_{\\hat{' + (x === 'ₓ' ? 'x' : 'y') + '}}')
+        .replace(/[₀-₉₋₊ᵢₙₘₖₓᵧ]+/gu, s =>
         '_{' + Array.from(s, x => '0123456789-+inmkxy'[sub.indexOf(x)]).join('') + '}')
-        .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+/gu, s =>
-            '^{' + Array.from(s, x => '⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(x)).join('') + '}')
-        .replace(/[ⁱⁿᵐᵏˣʸ]/gu, c=>'^{' + exponents[c] + '}')
+        .replace(/[ⁱⁿᵐᵏˣʸ⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺⁽⁾]+/gu, s => {
+            if (/^⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}[⁻⁺](?:[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}|⁽⁻[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}⁾)$/u.test(s))
+                return '^{' + Array.from(s, c => '0123456789-+()'['⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺⁽⁾'.indexOf(c)]).join('') + '}';
+            if (!/^(?:[ⁱⁿᵐᵏˣʸ]?⁻)?(?:[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[ⁱⁿᵐᵏˣʸ])$/u.test(s))
+                throw Error('invalid exponent');
+            return '^{' + Array.from(s, x => exponents[x] ?? (x === '⁻' ? '-' : '⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(x))).join('') + '}';
+        })
         .replace(/%/gu, '\\%').replace(/…/gu, '\\ldots ');
     value = value.replace(/⟦([^⟦⟧∕]+)∕([^⟦⟧∕]+)⟧/gu,'\\frac{$1}{$2}');
-    if (/[⟦⟧∕̂₋]/u.test(value)) throw Error('invalid structure');
+    if (/[⟦⟧∕̂₋⁻]/u.test(value)) throw Error('invalid structure');
     return value;
 }
 

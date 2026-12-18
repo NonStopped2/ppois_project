@@ -39,20 +39,100 @@ std::optional<std::vector<cv::Rect>> detectFormulas(const cv::Mat& color, cv::Si
 }
 
 namespace {
+// Presentation controls can look like a subscript. Only suppress a new
+// isolated proposal at the very edge, never a region containing existing text.
+bool navigationStrip(const cv::Mat& gray, cv::Rect r) {
+    if (r.x < .85 * gray.cols || r.y < .95 * gray.rows || r.height > .04 * gray.rows ||
+        r.width > .08 * gray.cols || r.width < 2 * r.height)
+        return false;
+    double lo, hi;
+    cv::minMaxLoc(gray(r), &lo, &hi);
+    if (hi - lo > 100)
+        return false;
+    cv::Mat ink, labels, stats, centers;
+    cv::threshold(gray(r), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+    int count = cv::connectedComponentsWithStats(ink, labels, stats, centers);
+    int icons = 0;
+    for (int i = 1; i < count; ++i) {
+        int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        if (h >= .48 * r.height && w >= .8 * h && w <= 1.4 * h)
+            ++icons;
+    }
+    return icons >= 3;
+}
+
 // A proposal may include a surrounding parenthesis, dash or conjunction.
 // Recheck the word's own pixels without deleting any neighbouring text.
 void retryInline(OcrResult& out, const std::vector<cv::Rect>& proposals, const cv::Mat& gray,
                  LocalModels& models, tesseract::TessBaseAPI& api) {
     for (auto& line : out.blocks) {
+        if (line.light && line.words.size() >= 2 && models.enabled()) {
+            auto& tail = line.words.back();
+            auto r = box(tail);
+            if (tail.kind == WordKind::Text && tail.confidence < 65 && tail.text.size() == 4 &&
+                tail.text[1] == '(' && tail.text.back() == ')' && r.height >= 20 &&
+                r.width < 3*r.height && r.width >= r.height) {
+                cv::Mat inverted;
+                cv::bitwise_not(gray(expand(r, 3, 3, gray.size())), inverted);
+                auto value = models.read('F', inverted, "");
+                if ((value.rfind("δ(", 0) == 0 || value.rfind("Δ(", 0) == 0) &&
+                    value.size() <= 8 && value.back() == ')') {
+                    tail.text = value;
+                    tail.reason = "light formula suffix verified";
+                }
+            }
+        }
         if (line.light || line.kind != BlockKind::Body || line.words.size() < 2)
             continue;
         for (auto& word : line.words) {
+            // In italic fonts an isolated x can be read as a digit.
+            // Require the crossing, a full pair of arms, a detector proposal or a surrounding sentence
+            // and agreement of the math reader on the tight crop.
+            if (word.kind == WordKind::Text && (word.text == "©" ||
+                (word.text.size() == 1 && std::isdigit(static_cast<unsigned char>(word.text[0])))) &&
+                &word != &line.words.front() && &word != &line.words.back()) {
+                const auto r = box(word);
+                if (r.height >= 18 && r.width >= .85*r.height && r.width < 1.2*r.height &&
+                    (r & cv::Rect({}, gray.size())) == r &&
+                    (std::any_of(proposals.begin(), proposals.end(), [&](auto q) {
+                        return q.area() < 7*r.area() && (q & r).area() > .65*r.area();
+                    }) || (line.words.size() >= 5 && prose(line.words.front().text)))) {
+                    cv::Mat ink, grid;
+                    cv::threshold(gray(r), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+                    cv::resize(ink, grid, {5, 5}, 0, 0, cv::INTER_AREA);
+                    auto at = [&](int x, int y) { return grid.at<unsigned char>(y, x); };
+                    const bool crossed = at(0, 0) > 50 && at(4, 0) > 50 && at(0, 4) > 50 && at(4, 4) > 50;
+                    const bool italic = at(4, 0) > 180 && at(0, 4) > 180 && at(2, 0) > 150 &&
+                                        at(2, 4) > 150 && at(0, 1) + at(0, 0) > 35 && at(4, 3) > 45;
+                    if (at(2, 2) > 150 && at(0, 2) < 70 && at(4, 2) < 70 && (crossed || italic) &&
+                        models.read('F', gray(expand(r, 6, 6, gray.size())), "") == "x" &&
+                        (crossed || models.read('F', gray(expand(r, 8, 8, gray.size())), "") == "x")) {
+                        word = {"x", bounds(r), 95, WordKind::Formula, {}, {}, {}, "crossing verified in prose"};
+                        continue;
+                    }
+                }
+            }
             if (!models.enabled() || word.kind != WordKind::Text || !word.exponent.empty() ||
                 !word.suffix.empty() || word.confidence >= 85)
                 continue;
             const auto b = box(word);
             if (b.height < 18 || b.width > 3 * b.height || (b & cv::Rect({}, gray.size())) != b)
                 continue;
+            // A small function in prose can fall outside detector proposals.
+            // Verify two margins and require a hatted variable, never a digit.
+            if (word.confidence < 70 && b.width > 1.3 * b.height && b.width < 2.4 * b.height &&
+                (word.text.rfind("А(", 0) == 0 || word.text.rfind("д(", 0) == 0 ||
+                 word.text.rfind("0(", 0) == 0) && word.text.back() == ')' &&
+                std::any_of(line.words.begin(), line.words.end(), [](const auto& w) { return prose(w.text); })) {
+                auto value = models.read('F', gray(expand(b, 5, 5, gray.size())), "");
+                if ((value.rfind("δ(", 0) == 0 || value.rfind("Δ(", 0) == 0) && value.size() == 7 &&
+                    std::isalpha(static_cast<unsigned char>(value[3])) && value.substr(4) == "̂)" &&
+                    models.read('F', gray(expand(b, 8, 8, gray.size())), "") == value) {
+                    word = {value, bounds(b), 95, WordKind::Formula, {}, {}, {}, "inline function verified"};
+                    continue;
+                }
+            }
             auto hit = std::find_if(proposals.begin(), proposals.end(), [&](auto r) {
                 return r.height <= 2 * b.height && r.width < 3 * b.width &&
                        (r & b).area() > .4 * b.area();
@@ -61,7 +141,9 @@ void retryInline(OcrResult& out, const std::vector<cv::Rect>& proposals, const c
                 continue;
             cv::Rect glyph = b;
             std::string prefix, suffix;
-            const auto& text = word.text;
+            auto text = word.text;
+            if (text.rfind("(А(", 0) == 0)
+                text.replace(1, 2, "A");
             const bool digit = text.size() == 1 && std::isdigit(static_cast<unsigned char>(text[0])) &&
                                word.confidence < 60 && b.width > .78 * b.height && hit->contains(b.tl());
             const bool joined = word.confidence < 65 && text.size() == 3 && text.back() == '.' &&
@@ -224,8 +306,13 @@ void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, con
                 {completeRow(std::move(second)), BlockKind::DisplayMath}};
     };
     for (auto& line : out.blocks) {
-        if (line.words.size() == 1 && line.words.front().kind == WordKind::Review &&
-            line.words.front().suffix.empty()) {
+        if (line.words.size() != 1 || !line.words.front().suffix.empty())
+            continue;
+        const auto& w = line.words.front();
+        // Full-row OCR may swallow a short conjunction between two equations.
+        // Check the pixels even on an accepted multi-equation row.
+        if (w.kind == WordKind::Review || (w.kind == WordKind::Formula &&
+            std::count(w.text.begin(), w.text.end(), '=') >= 2 && w.text.find("⟧") != std::string::npos)) {
             auto pair = split(box(line.words.front()) & cv::Rect({}, gray.size()));
             if (!pair.empty())
                 line.words = completeRow(std::move(pair));
@@ -270,6 +357,10 @@ void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, con
         if (hint.find("—") != std::string::npos || hint.find("–") != std::string::npos)
             continue;
         if (!target) {
+            if (navigationStrip(gray, r)) {
+                out.decisions.push_back("MFD: ignored navigation icons");
+                continue;
+            }
             auto rows = stacked(r);
             if (!rows.empty()) {
                 for (auto& row : rows)

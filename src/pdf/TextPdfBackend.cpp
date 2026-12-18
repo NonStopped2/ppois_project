@@ -358,7 +358,7 @@ class PageWriter {
     bool equation(const std::string& value) {
         struct Part {
             std::string top, bottom;
-            double width;
+            double width = 0;
         };
         std::vector<Part> parts;
         auto measure = [&](const std::string& s) {

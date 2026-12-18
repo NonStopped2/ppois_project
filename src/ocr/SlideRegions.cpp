@@ -168,7 +168,7 @@ struct IndexSample {
     cv::Mat base, digit;
 };
 
-IndexSample indexSample(const cv::Mat& gray, const cv::Rect& area, std::string name = {}) {
+IndexSample indexSample(const cv::Mat& gray, const cv::Rect& area, const std::string& name = {}) {
     cv::Mat ink, labels, stats, centers;
     cv::threshold(gray(area), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
     int n = cv::connectedComponentsWithStats(ink, labels, stats, centers);
@@ -269,15 +269,16 @@ OcrWord regions::recognize(OcrResult& out, const cv::Mat& gray, LocalModels* mod
     }
     auto value = models ? models->read('F', image, context) : std::string();
 
-    bool accepted = !value.empty() && (!fraction || value.find("⟦") != std::string::npos) &&
-                    continuesBelow(out, r, value);
-    if (accepted && context.find('=') != std::string::npos && value.find('=') == std::string::npos)
-        accepted = false;
+    const bool valid = !value.empty() && (!fraction || value.find("⟦") != std::string::npos) &&
+                       (context.find('=') == std::string::npos || value.find('=') != std::string::npos);
+    const bool accepted = valid && continuesBelow(out, r, value);
     out.decisions.push_back(accepted ? "expression: dual model reading" : "expression: original retained");
     if (accepted)
         return {value, bounds(r), 95, WordKind::Formula, {}, {}, {}, "formula OCR agreement"};
     OcrWord word{"[?]", bounds(r), 0,  WordKind::Review,
                  {},    {},        {}, fraction ? "fraction review" : "expression review"};
+    if (valid)
+        word.pendingContinuation = std::move(value);
     // Remove projector grey only in the review copy. Preserve the untouched
     // input for recognition and keep very low-contrast fragments as-is.
     double lo, hi;
@@ -290,6 +291,97 @@ OcrWord regions::recognize(OcrResult& out, const cv::Mat& gray, LocalModels* mod
         paper = image;
     cv::imencode(".png", paper, word.crop);
     return word;
+}
+
+// The row beneath a derivation can itself require math OCR. Revisit
+// pending candidates in reading order, after both passes have finished.
+void resolveDisplayRows(OcrResult& out, const cv::Mat& gray) {
+    auto& rows = out.blocks;
+    for (size_t i = rows.size(); i-- > 0;) {
+        auto& row = rows[i];
+        if (row.words.empty())
+            continue;
+        auto& w = row.words.front();
+        if (row.words.size() == 1 && w.kind == WordKind::Review &&
+            !w.pendingContinuation.empty() && i+1 < rows.size()) {
+            const auto& next = rows[i+1];
+            if (next.column == row.column && !next.light && !next.words.empty() &&
+                next.words.front().kind == WordKind::Formula) {
+                const auto& rhs = next.words.front();
+                const auto a = box(w), b = box(rhs);
+                const auto gap = b.y - a.br().y;
+                for (const std::string sign : {"≤", "≥", "="}) {
+                    auto& lhs = w.pendingContinuation;
+                    if (lhs.size() <= sign.size() || lhs.compare(lhs.size()-sign.size(), sign.size(), sign) ||
+                        rhs.text.size() <= sign.size() || rhs.text.compare(0, sign.size(), sign) ||
+                        gap < -a.height/5 || gap > 2*std::max(a.height, b.height) ||
+                        b.x >= a.br().x || b.br().x <= a.x)
+                        continue;
+                    w = {lhs, w.bounds, 95, WordKind::Formula, {}, {}, {}, "confirmed continuation"};
+                    out.decisions.push_back("display relation confirmed by following equation");
+                    break;
+                }
+            }
+        }
+        for (auto& word : row.words)
+            word.pendingContinuation.clear();
+    }
+    // Two review boxes can omit ink between them, including a leading
+    // zero or decimal separator. Keep the whole original interval in one
+    // bitmap. Never absorb an accepted word, punctuation or a different row.
+    for (auto& row : rows) {
+        auto& words = row.words;
+        for (size_t j = 1; j < words.size();) {
+            auto& left = words[j-1];
+            const auto& right = words[j];
+            const auto a = box(left), b = box(right);
+            const int gap = b.x - a.br().x;
+            const int h = std::max(a.height, b.height);
+            const int shared = std::min(a.br().y, b.br().y) - std::max(a.y, b.y);
+            const auto both = a | b;
+            if (left.kind != WordKind::Review || right.kind != WordKind::Review ||
+                left.crop.empty() || right.crop.empty() || !left.suffix.empty() || !right.suffix.empty() ||
+                !left.exponent.empty() || !right.exponent.empty() || left.cropIncludesSuffix || right.cropIncludesSuffix ||
+                gap < 0 || gap > 1.5*h || shared < .6*std::min(a.height, b.height) ||
+                both.width > 18*h || both.area() > 1100000 ||
+                (both & cv::Rect({}, gray.size())) != both) {
+                ++j;
+                continue;
+            }
+            const auto patch = expand(both, 3, 3, gray.size());
+            std::vector<unsigned char> original;
+            if (!cv::imencode(".png", gray(patch), original)) {
+                ++j;
+                continue;
+            }
+            left.bounds = bounds(both);
+            left.crop = std::move(original);
+            left.reason = "contiguous original review span";
+            words.erase(words.begin()+j);
+        }
+    }
+    // A small overlapping detector proposal may be a single glyph from
+    // an already verified display. Keep neighbouring or partial crops.
+    for (auto& row : rows) {
+        if (row.words.size() != 1 || row.words.front().kind != WordKind::Review)
+            continue;
+        const auto r = box(row.words.front());
+        if (r.empty())
+            continue;
+        for (const auto& other : rows) {
+            if (other.words.size() != 1 || other.words.front().kind != WordKind::Formula)
+                continue;
+            const auto& formula = other.words.front();
+            const auto area = box(formula);
+            if (formula.text.find('=') != std::string::npos && area.width > 4*r.width &&
+                (area & r).area() >= .94*r.area()) {
+                row.words.clear();
+                out.decisions.push_back("nested glyph already covered by equation");
+                break;
+            }
+        }
+    }
+    prune(out);
 }
 
 // Recover isolated display rows before template matching. In a perspective-

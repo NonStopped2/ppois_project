@@ -50,8 +50,8 @@ void prune(std::vector<OcrBlock>& lines) {
 // Detect long groups of strokes on each polarity independently of OCR boxes.
 struct Region {
     cv::Rect rect;
-    bool light;
-    float slope;
+    bool light = false;
+    float slope = 0;
 };
 std::vector<Region> regions(const cv::Mat& gray) {
     std::vector<Region> result;
@@ -319,6 +319,40 @@ void retryMixedScript(OcrResult& out, const cv::Mat& gray, tesseract::TessBaseAP
         auto& words = line.words;
         if (line.light || words.size() < 3)
             continue;
+        // A short word at a line boundary has only one same-line neighbour.
+        // Confirm both spellings in two crops, preserving case for acronyms.
+        for (size_t i : {size_t(0), words.size()-1}) {
+            auto& w = words[i];
+            const auto& near = words[i == 0 ? 1 : i-1];
+            if (w.kind != WordKind::Text || near.kind != WordKind::Text || !cyrillic(near.text) ||
+                near.confidence < 75 || w.text.size() < 2 || w.text.size() > 4 ||
+                w.text.find_first_not_of("ABCEHKMOPTXacekopx") != std::string::npos ||
+                out.retries + 2 > retryLimit)
+                continue;
+            std::string shape;
+            for (auto c : w.text) {
+                if (shape.empty() && !i && c == 'T')
+                    shape += "Т";
+                else
+                    shape += lowerCyrillic[latinLookalikes.find(std::toupper(static_cast<unsigned char>(c)))];
+            }
+            const auto pair = box(w) | box(near);
+            auto read = [&](int gap) {
+                ++out.retries;
+                auto patch = gray(pad(pair, gap, gray.size()));
+                api.SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+                api.SetImage(patch.data, patch.cols, patch.rows, 1, static_cast<int>(patch.step));
+                std::unique_ptr<char[]> result(api.GetUTF8Text());
+                std::string text = result ? result.get() : "";
+                text.erase(text.find_last_not_of(" \t\r\n") + 1);
+                return text;
+            };
+            auto expected = i ? near.text + " " + shape : shape + " " + near.text;
+            if (read(4) == expected && read(8) == expected) {
+                w.text = shape;
+                w.reason = "line boundary confirmed by neighbouring word";
+            }
+        }
         for (size_t i = 1; i + 1 < words.size(); ++i) {
             auto& w = words[i];
             if (w.kind != WordKind::Text || !cyrillic(words[i - 1].text) || !cyrillic(words[i + 1].text))
@@ -400,6 +434,31 @@ void checkText(OcrResult& out, const cv::Mat& gray, LocalModels& models) {
                     tail.text = shape;
                     tail.reason = "end-of-line script verified by neighbour";
                 }
+            }
+        }
+        // A digit enumeration can have a fused final pair. Require the complete
+        // line to agree twice, including every other digit and punctuation mark.
+        if (!line.light && words.size() >= 5 && models.enabled()) {
+            for (size_t j = 2; j < words.size(); ++j) {
+                auto& w = words[j];
+                if (w.kind != WordKind::Text || w.confidence >= 85 || w.text.find(')') == std::string::npos ||
+                    words[j-1].text.size() != 2 || words[j-1].text.back() != ',' ||
+                    !std::isdigit(static_cast<unsigned char>(words[j-1].text[0])))
+                    continue;
+                auto read = [&](int margin) {
+                    return models.read('T', gray(pad(extent(line), margin, gray.size())), blockText(line));
+                };
+                auto reply = read(4);
+                std::istringstream input(reply);
+                std::string tag, left, right;
+                size_t index;
+                if (input >> tag >> index >> left >> right && tag == "pair" && index == j &&
+                    left.size() == 1 && right.size() <= 4 && reply == read(8)) {
+                    w.text = left + " и " + right;
+                    w.reason = "digit enumeration confirmed by two line crops";
+                    out.decisions.push_back(w.reason);
+                }
+                break;
             }
         }
         // A panel border may have merged with the first word. Re-read the
@@ -628,13 +687,17 @@ void checkTerminalDots(OcrResult& out, const cv::Mat& gray) {
 // and a short stem below the arrow. A low-confidence letter alone is not evidence.
 bool pointerShape(const cv::Mat& gray, const OcrWord& word) {
     auto r = box(word) & cv::Rect({}, gray.size());
-    if (word.kind != WordKind::Text || word.confidence >= 65 || word.text.size() > 2 ||
+    if (word.kind != WordKind::Text || word.confidence >= 75 || word.text.size() > 2 ||
         r.height < 18 || r.height > gray.rows * .045 || r.width < .43 * r.height ||
         r.width > .78 * r.height)
         return false;
     cv::Mat tile;
     cv::resize(gray(r), tile, {10, 12}, 0, 0, cv::INTER_AREA);
     auto pixel = [&](int x, int y) { return int(tile.at<unsigned char>(y, x)); };
+    if ((word.text == "ь" || word.text == "Oo") && pixel(3, 6) - pixel(0, 6) > 38 &&
+        pixel(8, 1) - pixel(0, 1) > 38 && pixel(3, 5) - pixel(3, 10) > 50 &&
+        pixel(4, 6) - pixel(4, 9) > 50 && pixel(2, 11) - pixel(6, 11) > 12)
+        return true;
     if (pixel(3, 6) - pixel(0, 6) < 55 || pixel(4, 6) - pixel(4, 9) < 55 ||
         pixel(2, 11) - pixel(6, 11) < 45)
         return false;
@@ -650,10 +713,54 @@ void discardProjectionArtifacts(OcrResult& out, const cv::Mat& gray) {
     for (auto& line : out.blocks) {
         auto& words = line.words;
         auto r = extent(line) & cv::Rect({}, gray.size());
+        if (words.size() >= 3 && !line.light) {
+            words.erase(std::remove_if(words.begin(), words.end(), [&](const auto& w) {
+                if (w.kind != WordKind::Text || w.text != "|" || w.bounds.width >= .008*gray.cols ||
+                    w.bounds.x < .85 * gray.cols || w.bounds.height < 4 * w.bounds.width)
+                    return false;
+                const auto patch = box(w) & cv::Rect({}, gray.size());
+                if (patch.empty())
+                    return false;
+                double low, high;
+                cv::minMaxLoc(gray(patch), &low, &high);
+                return high < 175 && high - low < 45;
+            }), words.end());
+            if (words.empty())
+                continue;
+        }
         if (r.empty() || !std::all_of(words.begin(), words.end(), [](const auto& w) {
                 return w.kind == WordKind::Text;
             }))
             continue;
+        // A rounded panel corner can look like a detached parenthesis.
+        // Its left edge is bright, and the shadow fills the entire right edge.
+        if (words.size() == 1 && words.front().text == ")" && confidence(line) < 75 &&
+            r.x > .88 * gray.cols && r.height < .05 * gray.rows && r.width >= 6) {
+            cv::Mat grid;
+            cv::resize(gray(r), grid, {3, 3}, 0, 0, cv::INTER_AREA);
+            double left, right;
+            cv::minMaxLoc(grid.col(0), &left, nullptr);
+            cv::minMaxLoc(grid.col(2), nullptr, &right);
+            if (left - right > 25 && grid.at<uchar>(0, 1) - grid.at<uchar>(2, 1) > 20) {
+                words.clear();
+                out.decisions.push_back("panel corner");
+                continue;
+            }
+        }
+        // Strips of a panel border have nearly uniform rows even when
+        // their top and bottom have very different colours.
+        if (!line.light && confidence(line) < 45 && r.height < .04 * gray.rows &&
+            ((r.y == 0 && r.width < .05 * gray.cols) || (r.width > 8 * r.height && r.height < .01 * gray.rows) ||
+             (words.size() >= 2 && r.width < r.height && r.x < .15 * gray.cols))) {
+            cv::Mat rowMean, residual;
+            cv::reduce(gray(r), rowMean, 1, cv::REDUCE_AVG);
+            cv::absdiff(gray(r), cv::repeat(rowMean, 1, r.width), residual);
+            if (cv::mean(residual)[0] < 4 && cv::mean(gray(r))[0] < 210) {
+                words.clear();
+                out.decisions.push_back("uniform border rows");
+                continue;
+            }
+        }
         // The small navigation buttons are clustered at the lower right.
         // Exclude numbers, single symbols and high-contrast ink.
         auto faintIcon = [&] {
@@ -691,6 +798,24 @@ void discardProjectionArtifacts(OcrResult& out, const cv::Mat& gray) {
             cv::minMaxLoc(gray(r), &low, &high);
             flat = high < 135 && high - low < 24;
         }
+        // A strip of frame can produce several apparent letters, all in
+        // one solid component. Keep real text with separate letter bodies.
+        if (!line.light && confidence(line) < 45 && r.height < .035 * gray.rows &&
+            (r.width > 5*r.height || (r.width < r.height*1.25 && r.height < .014*gray.rows) ||
+             (words.size() > 1 && r.width < r.height)) &&
+            std::none_of(words.begin(), words.end(), [](const auto& w) {
+                return w.text.find_first_of("0123456789=+-") != std::string::npos;
+            })) {
+            cv::Mat ink, labels, stats, centers;
+            cv::threshold(gray(r), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+            int count = cv::connectedComponentsWithStats(ink, labels, stats, centers);
+            for (int i = 1; i < count; ++i) {
+                if (stats.at<int>(i, cv::CC_STAT_WIDTH) >= .98 * r.width &&
+                    stats.at<int>(i, cv::CC_STAT_AREA) > .43 * r.area() &&
+                    (r.width > 5*r.height || words.size() > 1 || words.front().text.size() > 1))
+                    flat = true;
+            }
+        }
         if (navigation || rule || flat) {
             words.clear();
             out.decisions.push_back(navigation ? "projection controls" : "thin panel border");
@@ -700,7 +825,7 @@ void discardProjectionArtifacts(OcrResult& out, const cv::Mat& gray) {
             words.front().bounds.width * 4 < words.front().bounds.height)
             words.erase(words.begin());
         const auto& last = words.back();
-        if ((words.size() == 1 || last.bounds.x - box(words[words.size() - 2]).br().x > last.bounds.height) &&
+        if ((words.size() == 1 || last.text == "ь" || last.bounds.x - box(words[words.size() - 2]).br().x > last.bounds.height) &&
             pointerShape(gray, last)) {
             words.pop_back();
             out.decisions.push_back("projected cursor");
@@ -1076,6 +1201,7 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     if (page.perspectiveCorrected)
         checkTerminalDots(out, gray);
     orderBlocks(out.blocks, out.imageWidth);
+    resolveDisplayRows(out, gray);
     out.text.clear();
     for (auto& l : out.blocks) {
         if (models && models->enabled() && l.kind == BlockKind::DisplayMath && l.words.size() == 1 &&

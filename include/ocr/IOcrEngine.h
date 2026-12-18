@@ -8,10 +8,10 @@ namespace lecture2pdf {
 
 // All coordinates refer to the final page, including locally recognized words.
 struct OcrBounds {
-    int x;
-    int y;
-    int width;
-    int height;
+    int x{};
+    int y{};
+    int width{};
+    int height{};
 };
 
 enum class WordKind { Text, Formula, Review };
@@ -19,8 +19,8 @@ enum class BlockKind { Body, Heading, Item, DisplayMath };
 
 struct OcrWord {
     std::string text;
-    OcrBounds bounds;
-    float confidence;
+    OcrBounds bounds{};
+    float confidence{};
     WordKind kind = WordKind::Text;
     std::string exponent;
     std::string suffix;
@@ -28,6 +28,8 @@ struct OcrWord {
     std::string reason;
     bool cropIncludesSuffix = false;
     bool subscript = false;
+    // Not output text. Held only until the next display row has been read.
+    std::string pendingContinuation{};
 };
 
 struct OcrBlock {
@@ -41,8 +43,8 @@ struct OcrBlock {
 struct OcrResult {
     std::string text;
     std::vector<OcrWord> words;
-    int imageWidth;
-    int imageHeight;
+    int imageWidth{};
+    int imageHeight{};
     std::vector<OcrBlock> blocks;
     std::string rawText;
     int retries = 0;

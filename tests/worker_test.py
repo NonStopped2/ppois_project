@@ -14,6 +14,134 @@ worker = runpy.run_path(str(script))
 
 
 class WorkerTests(unittest.TestCase):
+    def test_compound_exponents_preserve_signs_and_parentheses(self):
+        parse = worker["expression"]
+        self.assertEqual(parse(r"q=7^{-4+2}"), "q=7⁻⁴⁺²")
+        self.assertEqual(parse(r"z=8^{3-(-1)}"), "z=8³⁻⁽⁻¹⁾")
+        self.assertFalse(parse(r"q=7^{-2+}"))
+        self.assertFalse(parse(r"u=8^{2-(-1}"))
+        self.assertFalse(parse(r"u=8^{2-\input{a}}"))
+
+    def test_fraction_groups_and_ambiguous_connectors(self):
+        parse = worker["expression"]
+        self.assertEqual(parse(r"\frac{|b-{\hat{c}}|}{|d|}"), "⟦|b−ĉ|∕|d|⟧")
+        self.assertEqual(parse(r"(\frac{\hat{m}}{\hat{n}})+q"), "(⟦m̂∕n̂⟧)+q")
+        bad = r"b=\frac{u}{v}ab\delta=\frac{q}{r}"
+        self.assertFalse(worker["consensus"]([bad, bad], ""))
+
+    def test_continuation_needs_a_real_sign_and_matching_bodies(self):
+        reader = worker["Reader"]()
+        reader.pix_pass = Mock(return_value="z=|u-v|")
+        blank = Image.new("L", (460, 92), 255)
+        self.assertFalse(reader.continuation(blank, "", None))
+        with patch.dict(reader.continuation.__globals__,
+                        {"edge_inequality": lambda *a, **k: ("≥", 420)}):
+            self.assertEqual(reader.continuation(blank, "", None), "z=|u−v|≥")
+            self.assertFalse(reader.continuation(blank, "z=|u-v|<", None))
+            reader.pix_pass.side_effect = ["q=|r+s|", "q=|r-s|"]
+            self.assertFalse(reader.continuation(blank, "", None))
+
+    def test_percentage_checks_rounding_and_visual_slashes(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (400, 90), 255)
+        draw = ImageDraw.Draw(sample)
+        value = "β₄=⟦2∕5⟧·10⁻²⁺¹·100%₀≈4,0%₀"
+        check = worker["checked_percentage"]
+        hint = "100% ... 4.0%"
+        self.assertFalse(check(value, hint, sample))
+        for x in (194, 368):
+            draw.line((x+22, 24, x, 57), fill=0, width=3)
+        self.assertEqual(check(value, hint, sample), value.replace("₀", ""))
+        self.assertFalse(check(value, "100% ... 4.1%", sample))
+        self.assertFalse(check(value.replace("∕5","∕6"), hint, sample))
+        self.assertFalse(check(value.replace("∕5","∕0"), hint, sample))
+
+    def test_hat_is_still_a_fraction_argument(self):
+        parse = worker["expression"]
+        self.assertEqual(parse(r"\frac{\widehat{x}}{\hat{y}}"), "⟦x̂∕ŷ⟧")
+        self.assertEqual(parse(r"{\hat{z}}=1"), "ẑ=1")
+        self.assertFalse(parse(r"\frac{\hat{x}}{}"))
+        self.assertFalse(parse(r"\frac{\hat{x}}{\input{foo}}"))
+
+    def test_symbolic_offsets_and_hatted_indices(self):
+        parse = worker["expression"]
+        self.assertEqual(parse(r"\Delta_{\hat{x}}"), "Δₓ̂")
+        self.assertEqual(parse(r"a_{-m}10^{-m}+a_{n-1}10^{n-1}"), "a₋ₘ10⁻ᵐ+aₙ₋₁10ⁿ⁻¹")
+        self.assertEqual(parse(r"10^{i-n}"), "10ⁱ⁻ⁿ")
+        for bad in (r"10^{i-}", r"10^{i-junk}", r"a_{-}", r"10^{--2}"):
+            self.assertFalse(parse(bad))
+
+    def test_pointer_requires_detached_location_and_open_centre(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (360, 85), 255)
+        draw = ImageDraw.Draw(sample)
+        draw.rectangle((30, 30, 64, 54), fill=0)
+        draw.polygon([(316, 29), (316, 46), (320, 44), (323, 50),
+                      (326, 50), (324, 43), (329, 43)], outline=0, width=2)
+        clean = worker["without_pointer"](sample)
+        self.assertEqual(clean.crop((310, 20, 350, 60)).getextrema(), (255, 255))
+        self.assertEqual(sample.getpixel((316, 35)), 0)
+        draw.rectangle((300, 30, 306, 45), fill=0)
+        self.assertIs(worker["without_pointer"](sample), sample)
+        draw.rectangle((316, 29, 329, 50), fill=0)
+        self.assertIs(worker["without_pointer"](sample), sample)
+
+    def test_extra_equals_requires_both_engines_and_visible_plus_minus(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (240, 60), 255)
+        draw = ImageDraw.Draw(sample)
+        for y in [22, 32]:
+            draw.rectangle((42, y, 67, y+2), fill=0)
+        draw.rectangle((140, 16, 143, 43), fill=0)
+        draw.rectangle((128, 28, 155, 31), fill=0)
+        value = r"u=\hat{u}\pm\Delta"
+        vote = worker["consensus"]
+        self.assertFalse(vote([value]*3, "== A", sample, pix_count=2))
+        draw.rectangle((128, 43, 155, 46), fill=0)
+        self.assertFalse(vote([value]*2, "== A", sample, pix_count=2))
+        self.assertEqual(vote([value]*3, "== A", sample, pix_count=2), "u=û±Δ")
+        self.assertFalse(vote([value]*3, "2== A", sample, pix_count=2))
+
+    def test_scientific_notation_preserves_precision(self):
+        vote = worker["consensus"]
+        value = r"\Delta(\hat{u}_2)=10^{-3}=0{\mathrm{,}}001."
+        self.assertEqual(vote([value]*2, "A = 10- = 0,001."), "Δ(û₂)=10⁻³=0,001.")
+        self.assertFalse(vote([value]*2, "A = 10- = 0,0010."))
+        self.assertFalse(vote([value.replace("-3", "-2")]*2, "A = 10- = 0,001."))
+        self.assertFalse(worker["expression"](r"10^{-3+}"))
+        pair = r"u=4\mathrm{,}3\mathrm{;~}v=4\mathrm{,}5\mathrm{.}"
+        self.assertEqual(vote([pair]*2, "u=4,3; v=4,5."), "u=4,3;v=4,5.")
+        self.assertFalse(worker["expression"](r"x=1;abc"))
+
+    def test_inequality_lower_stroke_is_required(self):
+        from PIL import ImageDraw, ImageOps
+        crop = Image.new("L", (230, 100), 255)
+        draw = ImageDraw.Draw(crop)
+        draw.line([(44, 24), (10, 40), (44, 56)], fill=0, width=4)
+        draw.line([(62, 45), (222, 45)], fill=0, width=4)
+        check = worker["edge_inequality"]
+        formula = r"<\frac{x}{y}"
+        vote = worker["consensus"]
+        self.assertFalse(check(crop))
+        self.assertEqual(vote([formula]*2, "<", crop), "<⟦x∕y⟧")
+        draw.line([(10, 51), (44, 67)], fill=0, width=4)
+        self.assertEqual(check(crop), "≤")
+        self.assertEqual(check(ImageOps.mirror(crop), True), "≥")
+        self.assertEqual(vote([formula]*2, "<", crop), "≤⟦x∕y⟧")
+        self.assertFalse(vote([formula.replace("<", ">")]*2, ">", crop))
+        self.assertFalse(check(crop.crop((0, 0, 230, 55))))
+
+    def test_list_repair_checks_context_and_digits(self):
+        pair = worker["enumeration_pair"]
+        src = "Числа (1, 7, 2, 6и3)."
+        self.assertEqual(pair(src, "Числа (1, 7, 2, 6 и 3)."), "pair 4 6 3).")
+        for changed in ("Числа (1, 9, 2, 6 и 3).", "Числа (1, 7, 2, 8 и 3).",
+                        "Числа (1, 7, 2, 6 и 4).", "Числа (1, 7, 2, 6 + 3)."):
+            self.assertFalse(pair(src, changed))
+        self.assertFalse(pair("Вес 6.3", "Вес 6 и 3"))
+        self.assertEqual(worker["propose"]("в этом 6лове ошибка", "в этом слове ошибка"), "2 слове")
+        self.assertFalse(worker["propose"]("в этом 6лове ошибка", "в этом слове опечатка"))
+
     def test_extended_expressions_keep_closed_notation(self):
         parse = worker["expression"]
         self.assertEqual(parse(r"\Delta(\hat{x})\leq10^i/2"), "Δ(x̂)≤10ⁱ/2")

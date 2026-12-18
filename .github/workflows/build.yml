@@ -47,3 +47,9 @@ jobs:
         run: /usr/bin/python3 tests/pdf_integration.py --binary build/lecture2pdf_pdf_demo --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
       - name: Check optional detector protocol and PDF fallback
         run: /usr/bin/python3 tests/detector_integration.py build/lecture2pdf_pdf_demo /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+      - name: Check whole-equation scoring
+        run: /usr/bin/python3 tests/equation_benchmark_test.py
+      - name: Check formula rendering
+        run: |
+          npm ci --prefix tools/math --ignore-scripts --no-audit --no-fund
+          node tests/math_test.cjs

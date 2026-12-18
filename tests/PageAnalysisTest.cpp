@@ -29,6 +29,72 @@ OcrResult analyze(std::vector<OcrBlock> blocks,
     return out;
 }
 
+TEST(PageAnalysis, DeferredEquationsRequireAdjacentMatchingRelations) {
+    auto lhs = word("[?]", 120, 110, 340);
+    lhs.kind = WordKind::Review;
+    lhs.pendingContinuation = "a=|b|≥";
+    lhs.crop = {1, 2};
+    auto rhs = word("≥c+d", 140, 160, 200);
+    rhs.kind = WordKind::Formula;
+    auto resolve = [&](OcrWord tail) {
+        OcrResult out{};
+        out.blocks = {{{lhs}, BlockKind::DisplayMath}, {{tail}, BlockKind::DisplayMath}};
+        resolveDisplayRows(out, {});
+        return out.blocks.front().words.front();
+    };
+    auto accepted = resolve(rhs);
+    EXPECT_EQ(accepted.text, "a=|b|≥");
+    EXPECT_EQ(accepted.kind, WordKind::Formula);
+    EXPECT_TRUE(accepted.crop.empty());
+    EXPECT_TRUE(accepted.pendingContinuation.empty());
+    rhs.text = "≤c+d";
+    EXPECT_EQ(resolve(rhs).kind, WordKind::Review);
+    EXPECT_EQ(resolve(rhs).crop, lhs.crop);
+    EXPECT_TRUE(resolve(rhs).pendingContinuation.empty());
+    rhs.text = "≥c+d";
+    rhs.bounds.y = 500;
+    EXPECT_EQ(resolve(rhs).kind, WordKind::Review);
+    rhs.bounds.y = 160;
+    rhs.bounds.x = 630;
+    EXPECT_EQ(resolve(rhs).kind, WordKind::Review);
+}
+
+TEST(PageAnalysis, AdjacentReviewImagesPreserveTheGapButNeverAbsorbProse) {
+    cv::Mat page(200, 600, CV_8U, cv::Scalar(255));
+    cv::rectangle(page, {139, 103, 5, 5}, cv::Scalar(0), cv::FILLED);
+    auto a = word("[?]", 65, 80);
+    a.kind = WordKind::Review;
+    a.crop = {1};
+    auto b = a;
+    b.bounds.x = 155;
+    auto c = b;
+    c.bounds.x = 265;
+    OcrResult out{};
+    out.blocks = {{{a, b, word("and", 220, 80, 35), c}}};
+    resolveDisplayRows(out, page);
+    const auto& words = out.blocks.front().words;
+    ASSERT_EQ(words.size(), 3u);
+    EXPECT_EQ(words[1].text, "and");
+    EXPECT_EQ(words[0].kind, WordKind::Review);
+    const auto crop = cv::imdecode(words[0].crop, cv::IMREAD_GRAYSCALE);
+    ASSERT_FALSE(crop.empty());
+    EXPECT_EQ(cv::countNonZero(crop < 128), 25);
+}
+
+TEST(PageAnalysis, OnlyAnEnclosedGlyphIsRedundant) {
+    auto confirmed = word("a=b", 120, 110, 340);
+    confirmed.kind = WordKind::Formula;
+    auto glyph = word("[?]", 195, 110, 30);
+    glyph.kind = WordKind::Review;
+    auto next = glyph;
+    next.bounds.x = 450;
+    OcrResult out{};
+    out.blocks = {{{confirmed}}, {{glyph}}, {{next}}};
+    resolveDisplayRows(out, {});
+    ASSERT_EQ(out.blocks.size(), 2u);
+    EXPECT_EQ(out.blocks.back().words.front().bounds.x, 450);
+}
+
 TEST(PageAnalysis, DistinguishesTerminalDotsFromAColonAndKeepsNumericText) {
     cv::Mat im(700, 1400, CV_8UC3, cv::Scalar::all(235));
     OcrBlock line{{word("See", 120, 300), word("section:", 220, 300, 160, 65)}};
@@ -46,6 +112,48 @@ TEST(PageAnalysis, DistinguishesTerminalDotsFromAColonAndKeepsNumericText) {
     end.kind = WordKind::Formula;
     end.reason = "formula OCR agreement";
     EXPECT_EQ(analyze({line}, im, true).text, "See z:\n");
+}
+
+TEST(PageAnalysis, DiscardSolidFrameFragmentsButKeepShortWordsAndNumbers) {
+    cv::Mat im(1100, 1400, CV_8UC3, cv::Scalar::all(235));
+    im(cv::Rect(80, 212, 150, 12)).setTo(cv::Scalar::all(90));
+    OcrBlock edge{{{"bad", {80, 210, 150, 15}, 30}}};
+    OcrBlock body{{word("Text", 220, 500)}};
+    EXPECT_EQ(analyze({edge, body}, im, true).text, "Text\n");
+    edge.words.front().text = "120";
+    EXPECT_NE(analyze({edge, body}, im, true).text.find("120"), std::string::npos);
+    im.setTo(cv::Scalar::all(235));
+    cv::putText(im, "kg", {80, 221}, cv::FONT_HERSHEY_SIMPLEX, .43, cv::Scalar::all(40), 1);
+    edge.words.front().text = "kg";
+    EXPECT_NE(analyze({edge, body}, im, true).text.find("kg"), std::string::npos);
+}
+
+TEST(PageAnalysis, PanelCornerMustHaveShadowAndBeNearTheEdge) {
+    cv::Mat im(1000, 1400, CV_8UC3, cv::Scalar::all(235));
+    OcrBlock body{{word("Text", 220, 320)}};
+    OcrBlock mark{{{")", {1290, 630, 21, 36}, 62}}};
+    auto corner = im(cv::Rect(1290, 630, 21, 36));
+    corner.colRange(14, 21).setTo(cv::Scalar::all(140));
+    corner(cv::Rect(7, 24, 7, 12)).setTo(cv::Scalar::all(155));
+    EXPECT_EQ(analyze({body, mark}, im, true).text, "Text\n");
+    corner.copyTo(im(cv::Rect(750, 630, 21, 36)));
+    mark.words.front().bounds.x = 750;
+    EXPECT_NE(analyze({body, mark}, im, true).text.find(")"), std::string::npos);
+    mark.words.front().bounds.x = 1290;
+    corner.setTo(cv::Scalar::all(235));
+    cv::ellipse(corner, {1, 18}, {14, 17}, 0, -90, 90, cv::Scalar::all(35), 2);
+    EXPECT_NE(analyze({body, mark}, im, true).text.find(")"), std::string::npos);
+}
+
+TEST(PageAnalysis, KeepsPrintedBarBesideProseButRemovesShadedFrame) {
+    cv::Mat im(1000, 1400, CV_8UC3, cv::Scalar::all(235));
+    OcrBlock body{{word("Here", 1020, 420), word("is", 1100, 420), word("|", 1270, 420, 6)}};
+    auto stripe = im(cv::Rect(1270, 420, 6, 32));
+    stripe.setTo(cv::Scalar::all(150));
+    EXPECT_EQ(analyze({body}, im, true).text, "Here is\n");
+    stripe.setTo(cv::Scalar::all(230));
+    stripe.colRange(2, 4).setTo(cv::Scalar::all(40));
+    EXPECT_NE(analyze({body}, im, true).text.find("|"), std::string::npos);
 }
 
 TEST(PageAnalysis, ProjectedCursorRequiresMatchingPixels) {

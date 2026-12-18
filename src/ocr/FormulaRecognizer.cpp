@@ -282,7 +282,7 @@ MathPage findMath(const cv::Mat& gray) {
     cv::boxFilter(gray, mean, CV_32F, {2 * radius + 1, 2 * radius + 1});
     struct Vote {
         Formula f;
-        int passes;
+        int passes = 0;
         int matching = 1;
     };
     std::vector<Vote> votes;

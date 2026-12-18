@@ -51,6 +51,11 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(right, [277, 10, 166, 55])
         for reading in ("", "x", "или?", "−", "и", "123", "|"):
             self.assertIsNone(split_bounds(image, bounds, lambda _: reading))
+        # A disconnected panel edge should not hide the two blank gaps.
+        frame = image.copy()
+        frame[64, 15:430] = 0
+        self.assertEqual(split_bounds(frame, bounds, lambda _: "при"), (left, word, right))
+        self.assertEqual(frame[64, 200], 0)
         # A continuous fraction bar or baseline must veto the split.
         image[40, 10:443] = 0
         self.assertIsNone(split_bounds(image, bounds, lambda _: "или"))

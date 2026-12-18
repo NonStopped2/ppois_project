@@ -28,6 +28,18 @@ def split_bounds(gray, bounds, identify=read_word):
         return None
     crop = gray[y:y+h, x:x+w]
     ink = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    # The edge of a projected panel can cover every column. Mask it
+    # only for gap detection. Leave both returned formula crops intact.
+    # An interior fraction bar, an underline close to the ink and any
+    # stroke attached to a glyph must survive.
+    if h >= 40:
+        for edge in (ink, ink[::-1]):
+            rows = np.flatnonzero((edge[:h//10] != 0).mean(axis=1) > .40)
+            if len(rows):
+                end = rows[-1] + 1
+                gap = max(3, h//30)
+                if not edge[end:end+gap].any():
+                    edge[:end] = 0
     blank = ink.max(axis=0) == 0
     gaps = np.where(np.diff(np.r_[0, blank, 0]))[0].reshape(-1, 2)
     gaps = [(int(a), int(b)) for a, b in gaps if b-a > .27*h]

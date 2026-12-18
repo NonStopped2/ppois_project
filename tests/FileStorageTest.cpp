@@ -7,6 +7,14 @@
 using namespace lecture2pdf;
 namespace fs = std::filesystem;
 
+#ifndef _WIN32
+TEST(FileStorage, KeepsTemporaryDirectoryPrivate) {
+    FileStorage storage;
+    const auto access = fs::status(storage.directory()).permissions();
+    EXPECT_EQ(access & (fs::perms::group_all | fs::perms::others_all), fs::perms::none);
+}
+#endif
+
 TEST(FileStorage, OwnsOnlyItsGeneratedDirectory) {
     FileStorage root;
     const auto unrelated = root.newPath(".txt");

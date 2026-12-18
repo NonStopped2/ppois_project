@@ -132,6 +132,43 @@ OcrBlock readRegion(tesseract::TessBaseAPI& api, const cv::Mat& gray, const Regi
     return line;
 }
 
+// A soft panel shadow may be read as several words or a formula crop.
+// Require a single ink run across the entire candidate and follow it
+// beyond the OCR box to the vertical side of a page-wide panel.
+bool panelShadow(const OcrBlock& line, const cv::Mat& gray) {
+    const auto r = extent(line) & cv::Rect({}, gray.size());
+    if (line.light || r.height < 6 || r.height > .04 * gray.rows || r.y < 2 * r.height ||
+        r.width < .25 * gray.cols || r.width < 12 * r.height || confidence(line) > 65 ||
+        std::any_of(line.words.begin(), line.words.end(), [](const auto& w) {
+            return w.kind == WordKind::Formula || !w.pendingContinuation.empty();
+        }))
+        return false;
+    double darkest, brightest;
+    cv::minMaxLoc(gray(r), &darkest, &brightest);
+    if (darkest < 100 || brightest - darkest < 35)
+        return false;
+    cv::Mat ink;
+    const auto cutoff = cv::threshold(gray(r), ink, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+    for (int x = 0; x < r.width; ++x) {
+        const auto col = ink.col(x);
+        const int n = cv::countNonZero(col);
+        if (!n || cv::boundingRect(col).height != n)
+            return false;
+    }
+    const auto band = gray.rowRange(r.y, r.br().y);
+    cv::Mat labels, stats, centers;
+    cv::connectedComponentsWithStats(band <= cutoff, labels, stats, centers);
+    const int id = labels.at<int>(cv::boundingRect(ink.col(0)).y, r.x);
+    if (!id || stats.at<int>(id, cv::CC_STAT_WIDTH) < .7 * gray.cols ||
+        cv::countNonZero(labels.colRange(r.x, r.br().x) == id) != cv::countNonZero(ink))
+        return false;
+    const int right = stats.at<int>(id, cv::CC_STAT_LEFT) + stats.at<int>(id, cv::CC_STAT_WIDTH);
+    const auto side = gray(cv::Rect(right - r.height, r.y - 2 * r.height, r.height, 2 * r.height));
+    cv::Mat peak;
+    cv::reduce(side, peak, 0, cv::REDUCE_MAX);
+    return cv::countNonZero(peak <= cutoff) >= std::max(2, r.height / 8);
+}
+
 // A separator can be segmented as an extra low-confidence OCR line.
 // Reject only a horizontally uniform strip or a duplicate over better text.
 void discardPanelNoise(OcrResult& out, const cv::Mat& gray) {
@@ -1410,6 +1447,15 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     if (page.perspectiveCorrected)
         preserveUncoveredRows(out, gray);
     orderBlocks(out.blocks, out.imageWidth);
+    if (page.perspectiveCorrected) {
+        for (auto& line : out.blocks) {
+            if (panelShadow(line, gray)) {
+                line.words.clear();
+                out.decisions.push_back("continuous panel shadow");
+            }
+        }
+        prune(out.blocks);
+    }
     // A wide crop containing just a continuous horizontal stroke below
     // a verified equation is a separator. Never drop a fraction with ink
     // on either side of the rule, or a standalone unresolved expression.

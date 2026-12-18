@@ -90,6 +90,40 @@ TEST(PageAnalysis, MissingParallelRowsAreKeptWithoutReplacingKnownText) {
     EXPECT_EQ(count(run(true, 6)), 0);
 }
 
+TEST(PageAnalysis, RejectsOnlyContinuousPanelShadowsWithAReturningSide) {
+    auto keep = [](bool review, bool side, const std::string& extra) {
+        cv::Mat im(900, 1200, CV_8UC3, cv::Scalar::all(220));
+        const auto shade = cv::Scalar::all(147);
+        cv::line(im, {110, 510}, {1090, 509}, shade, 8);
+        if (side)
+            cv::line(im, {1090, 509}, {1090, 410}, shade, 8);
+        if (extra == "fraction")
+            cv::circle(im, {720, 501}, 2, shade, cv::FILLED);
+        else if (extra == "minus")
+            cv::line(im, {780, 501}, {800, 501}, shade, 2);
+        else if (extra == "equals")
+            for (int y : {500, 503})
+                cv::line(im, {670, y}, {690, y}, shade, 1);
+        else if (extra == "underline")
+            cv::line(im, {660, 518}, {825, 518}, shade, 1);
+        auto mark = word(review ? "[?]" : "— а —", 625, 498, 450, 52);
+        mark.bounds.height = 23;
+        if (review)
+            mark.kind = WordKind::Review;
+        auto out = analyze({{{word("Paragraph", 60, 200, 190)}},
+                            {{mark}, review ? BlockKind::DisplayMath : BlockKind::Body}}, im, true);
+        return std::any_of(out.words.begin(), out.words.end(), [&](const auto& w) {
+            return w.text == mark.text;
+        });
+    };
+    for (bool review : {false, true}) {
+        EXPECT_FALSE(keep(review, true, ""));
+        EXPECT_TRUE(keep(review, false, ""));
+        for (auto ink : {"fraction", "minus", "equals", "underline"})
+            EXPECT_TRUE(keep(review, true, ink)) << ink;
+    }
+}
+
 TEST(PageAnalysis, SlopingRuleBelowEquationIsNotAFraction) {
     auto result = [](bool detachedInk) {
         cv::Mat page(700, 1400, CV_8UC3, cv::Scalar::all(255));

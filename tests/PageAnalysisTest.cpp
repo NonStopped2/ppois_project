@@ -69,6 +69,27 @@ TEST(PageAnalysis, PreservesUncertainNestedFunctionsWithoutDisplayEquations) {
     EXPECT_TRUE(ws[3].cropIncludesSuffix);
 }
 
+TEST(PageAnalysis, MissingParallelRowsAreKeptWithoutReplacingKnownText) {
+    auto run = [](bool occupied, int thickness) {
+        cv::Mat page(800, 1400, CV_8UC3, cv::Scalar::all(245));
+        for (int y : {260, 360})
+            for (int x = 340; x < 1070; x += 45)
+                cv::rectangle(page, {x, y, thickness, 50}, cv::Scalar::all(15), cv::FILLED);
+        std::vector<OcrBlock> rows{{{word("Before", 80, 155, 150)}}, {{word("After", 80, 490, 150)}}};
+        if (occupied)
+            rows.push_back({{word("Recognized", 310, 260, 740)}});
+        return analyze(rows, page, true);
+    };
+    auto count = [](const OcrResult& out) {
+        return std::count_if(out.words.begin(), out.words.end(), [](const auto& w) {
+            return w.reason == "uncovered paired display" && !w.crop.empty();
+        });
+    };
+    EXPECT_EQ(count(run(false, 6)), 2);
+    EXPECT_EQ(count(run(false, 13)), 2);
+    EXPECT_EQ(count(run(true, 6)), 0);
+}
+
 TEST(PageAnalysis, SlopingRuleBelowEquationIsNotAFraction) {
     auto result = [](bool detachedInk) {
         cv::Mat page(700, 1400, CV_8UC3, cv::Scalar::all(255));

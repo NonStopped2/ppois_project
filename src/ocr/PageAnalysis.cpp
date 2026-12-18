@@ -1044,6 +1044,66 @@ void orderBlocks(std::vector<OcrBlock>& blocks, int width) {
     }
 }
 
+// Look in the space between recognized lines for parallel display rows
+// missed by both word OCR and relation detection. A pointer can connect
+// the two rows in a contour mask, so group by horizontal ink density.
+// Never replace recognized content or invent a transcription.
+void preserveUncoveredRows(OcrResult& out, const cv::Mat& gray) {
+    if (gray.cols < 500 || out.blocks.size() < 2)
+        return;
+    std::vector<cv::Rect> lines;
+    for (const auto& b : out.blocks)
+        if (!b.words.empty())
+            lines.push_back(extent(b) & cv::Rect({}, gray.size()));
+    std::sort(lines.begin(), lines.end(), [](auto a, auto b) { return a.y < b.y; });
+    int top = 0;
+    for (auto line : lines) {
+        const int y = top;
+        top = std::max(top, line.br().y);
+        const int gap = line.y - y;
+        if (!y || gap < gray.cols / 12 || gap > gray.rows / 2)
+            continue;
+        const int margin = gray.cols / 12;
+        auto area = cv::Rect(margin, y, gray.cols - 2 * margin, gap);
+        auto paper = gray(area);
+        cv::Mat bg, ink;
+        int window = std::max(9, gray.cols / 50);
+        cv::blur(paper, bg, {window, window});
+        // Use the paper level over the gap, since a bold stroke can itself
+        // lower its local mean below the light-background threshold.
+        if (cv::mean(paper)[0] < 145)
+            continue;
+        ink = bg - paper > 28;
+        std::vector<cv::Rect> rows;
+        for (int j = 0; j < gap; ++j) {
+            if (cv::countNonZero(ink.row(j)) < .025 * paper.cols)
+                continue;
+            if (rows.empty() || j - rows.back().br().y > gray.cols / 120)
+                rows.emplace_back(0, j, paper.cols, 1);
+            else
+                rows.back().height = j - rows.back().y + 1;
+        }
+        if (rows.size() != 2)
+            continue;
+        for (auto& row : rows)
+            row = cv::boundingRect(ink(row)) + row.tl();
+        auto a = rows.front(), b = rows.back();
+        const int h = std::max(a.height, b.height);
+        if (h < gray.cols / 60 || std::min(a.height, b.height) < .7 * h || b.y - a.br().y > 2 * h ||
+            a.width < paper.cols * .3 || a.width < 5 * h || std::abs(a.width - b.width) > h ||
+            std::abs(a.x - b.x) > h || std::abs(a.x + a.width / 2 - paper.cols / 2) > paper.cols / 10 ||
+            std::min(a.x, b.x) < h || std::max(a.br().x, b.br().x) > paper.cols - h || a.y < h / 4 ||
+            gap - b.br().y < h / 4)
+            continue;
+        for (auto row : rows) {
+            auto r = row + area.tl();
+            OcrWord mark{"[?]", bounds(r), 0, WordKind::Review, {}, {}, {}, "uncovered paired display"};
+            if (cv::imencode(".png", gray(pad(r, h / 6, gray.size())), mark.crop))
+                out.blocks.push_back({{std::move(mark)}, BlockKind::DisplayMath});
+        }
+    }
+}
+
 // Treat short ambiguous tokens as images only when the page itself contains
 // mathematical notation. Never infer a variable from a similar-looking digit.
 void protectInlineMath(OcrResult& out, const cv::Mat& gray, LocalModels* models) {
@@ -1237,9 +1297,9 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
         out.decisions.push_back(detected ? "MFD active" : "MFD unavailable: geometry retained");
     }
     if (models && models->enabled()) {
-        recoverPanels(out, page.pixels, gray, *models, false, detected.has_value());
-        if (detected)
-            recoverPanels(out, page.pixels, gray, *models, true, true);
+        // Panel masks and symbol checks use local OCR independently of MFD.
+        recoverPanels(out, page.pixels, gray, *models, false, true);
+        recoverPanels(out, page.pixels, gray, *models, true, true);
     }
     if (page.perspectiveCorrected)
         discardProjectionArtifacts(out, gray);
@@ -1347,6 +1407,8 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
         out.decisions.push_back("math worker replies: " + std::to_string(models->mathReplies()));
     if (page.perspectiveCorrected)
         checkTerminalDots(out, gray);
+    if (page.perspectiveCorrected)
+        preserveUncoveredRows(out, gray);
     orderBlocks(out.blocks, out.imageWidth);
     // A wide crop containing just a continuous horizontal stroke below
     // a verified equation is a separator. Never drop a fraction with ink

@@ -69,6 +69,26 @@ TEST(PageAnalysis, PreservesUncertainNestedFunctionsWithoutDisplayEquations) {
     EXPECT_TRUE(ws[3].cropIncludesSuffix);
 }
 
+TEST(PageAnalysis, SlopingRuleBelowEquationIsNotAFraction) {
+    auto result = [](bool detachedInk) {
+        cv::Mat page(700, 1400, CV_8UC3, cv::Scalar::all(255));
+        auto formula = word("p=a+b", 300, 240, 460);
+        formula.kind = WordKind::Formula;
+        auto mark = word("[?]", 310, 280, 440);
+        mark.kind = WordKind::Review;
+        cv::line(page, {300, 286}, {760, 306}, cv::Scalar::all(0), 6);
+        if (detachedInk)
+            cv::circle(page, {535, 284}, 3, cv::Scalar::all(0), cv::FILLED);
+        return analyze({{{formula}, BlockKind::DisplayMath}, {{mark}, BlockKind::DisplayMath}}, page);
+    };
+    auto plain = result(false);
+    ASSERT_EQ(plain.blocks.size(), 1u);
+    EXPECT_EQ(plain.blocks.front().words.front().text, "p=a+b");
+    auto fraction = result(true);
+    ASSERT_EQ(fraction.blocks.size(), 2u);
+    EXPECT_EQ(fraction.blocks.back().words.front().kind, WordKind::Review);
+}
+
 TEST(PageAnalysis, DeferredEquationsRequireAdjacentMatchingRelations) {
     auto lhs = word("[?]", 120, 110, 340);
     lhs.kind = WordKind::Review;

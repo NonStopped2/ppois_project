@@ -1360,10 +1360,21 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
             continue;
         cv::Mat mask;
         cv::threshold(gray(r), mask, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
-        cv::Mat rule;
-        cv::morphologyEx(mask, rule, cv::MORPH_OPEN,
-                         cv::getStructuringElement(cv::MORPH_RECT, {r.width * 3 / 4, 1}));
-        if (cv::countNonZero(rule) < .15 * r.area() || cv::countNonZero(mask & ~rule) > .04 * r.area())
+        // A sloping edge need not fill any horizontal scanline. Require
+        // exactly one uninterrupted run in every column instead. Ink above
+        // or below a fraction bar, or two bars of an equals sign, fails.
+        int minThickness = r.height, maxThickness = 0;
+        for (int x = 0; x < mask.cols; ++x) {
+            const auto column = mask.col(x);
+            const int thickness = cv::countNonZero(column);
+            if (!thickness || cv::boundingRect(column).height != thickness) {
+                minThickness = 0;
+                break;
+            }
+            minThickness = std::min(minThickness, thickness);
+            maxThickness = std::max(maxThickness, thickness);
+        }
+        if (!minThickness || maxThickness > 2 * minThickness || maxThickness == mask.rows)
             continue;
         if (std::any_of(out.blocks.begin(), out.blocks.end(), [&](const auto& other) {
                 if (other.kind != BlockKind::DisplayMath || other.words.empty() ||

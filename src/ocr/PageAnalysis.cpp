@@ -577,6 +577,33 @@ void checkText(OcrResult& out, const cv::Mat& gray, LocalModels& models) {
             }
         }
     }
+    // Spend only the remaining text budget, after ordinary word checks.
+    for (auto& line : out.blocks) {
+        const auto& words = line.words;
+        if (!models.enabled() || words.size() < 2)
+            continue;
+        const bool prefix = line.kind == BlockKind::Body && !line.light && words.size() >= 3 &&
+                            words[0].text == "B" && words[0].kind == WordKind::Text;
+        const bool heading = line.kind == BlockKind::Heading && line.light &&
+            std::any_of(words.begin(), words.end(), [](const OcrWord& word) {
+                return word.text.size() >= 8 && word.confidence < 94;
+            });
+        if (!prefix && !heading)
+            continue;
+        auto area = prefix ? box(words[0]) | box(words[1]) | box(words[2]) : extent(line);
+        auto read = [&](int margin) {
+            cv::Mat cropped = gray(pad(area, margin, gray.size()));
+            if (heading) {
+                cv::Mat inverted;
+                cv::bitwise_not(cropped, inverted);
+                return models.read('H', inverted, "");
+            }
+            return models.read('H', cropped, "");
+        };
+        auto first = read(6);
+        if (!first.empty() && confirmProse(line, first, read(10)))
+            out.decisions.push_back("repeated prose reading confirmed");
+    }
 }
 
 // If ordinary OCR already sees an encoded index, require the independent
@@ -1260,6 +1287,69 @@ void protectInlineMath(OcrResult& out, const cv::Mat& gray, LocalModels* models)
 }
 
 } // namespace
+
+bool confirmProse(OcrBlock& line, const std::string& first, const std::string& second) {
+    auto& words = line.words;
+    if (first.empty() || first != second || words.size() < 2)
+        return false;
+    auto russian = [](const std::string& text) {
+        if (text.empty() || text.size() % 2)
+            return false;
+        for (size_t i = 0; i < text.size(); i += 2) {
+            unsigned char hi = text[i], lo = text[i+1];
+            if (!((hi == 0xd0 && (lo == 0x81 || (lo >= 0x90 && lo <= 0xbf))) ||
+                  (hi == 0xd1 && ((lo >= 0x80 && lo <= 0x8f) || lo == 0x91))))
+                return false;
+        }
+        return true;
+    };
+    if (line.kind == BlockKind::Body) {
+        // Only a sentence prefix corroborated by two unchanged words.
+        if (words.size() < 3 || words[0].text != "B" || words[0].kind != WordKind::Text ||
+            !words[0].exponent.empty() || !words[0].suffix.empty() ||
+            first != "В " + words[1].text + " " + words[2].text)
+            return false;
+        for (size_t i : {1u, 2u})
+            if (words[i].kind != WordKind::Text || words[i].confidence < 85 ||
+                words[i].text.size() < 8 || !russian(words[i].text))
+                return false;
+        words[0].text = "В";
+        words[0].reason = "Cyrillic prefix confirmed by two neighbouring words";
+        return true;
+    }
+    if (line.kind != BlockKind::Heading || !line.light)
+        return false;
+    std::istringstream input(first);
+    std::vector<std::pair<size_t, std::string>> changes;
+    std::string token;
+    bool anchor = false;
+    for (size_t i = 0; i < words.size(); ++i) {
+        const auto& w = words[i];
+        if (!(input >> token) || w.kind != WordKind::Text || !w.exponent.empty() || !w.suffix.empty())
+            return false;
+        if (token == w.text) {
+            anchor |= token.size() >= 8 && russian(token);
+            continue;
+        }
+        if (w.confidence >= 94 || token.size() != w.text.size() || token.size() < 8 ||
+            !russian(w.text) || !russian(token))
+            return false;
+        size_t differences = 0;
+        for (size_t j = 0; j < token.size(); j += 2)
+            differences += token.compare(j, 2, w.text, j, 2) != 0;
+        if (differences != 1)
+            return false;
+        changes.emplace_back(i, token);
+    }
+    if (!anchor || changes.empty() || changes.size() > 2 || changes.size() * 2 > words.size() ||
+        input >> token)
+        return false;
+    for (const auto& [i, replacement] : changes) {
+        words[i].text = replacement;
+        words[i].reason = "heading verified by two crops and unchanged context";
+    }
+    return true;
+}
 
 std::string blockText(const OcrBlock& block) {
     std::string text;

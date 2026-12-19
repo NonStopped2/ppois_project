@@ -1,3 +1,4 @@
+#include "ocr/PageAnalysis.h"
 #include "pdf/TextPdfBackend.h"
 #include <fstream>
 #include <iterator>
@@ -73,4 +74,27 @@ TEST(TesseractOcrEngine, WritesVerifiedLetterSubscriptsWithoutRasterFallback) {
     EXPECT_EQ(bytes.substr(0, 4), "%PDF");
     EXPECT_NE(bytes.find("/ToUnicode"), std::string::npos);
     EXPECT_EQ(bytes.find("/Subtype /Image"), std::string::npos);
+}
+
+TEST(TesseractOcrEngine, LimitsRepeatedHeadingReadsToSmallCyrillicCorrections) {
+    OcrBlock heading{{{"3."}, {"Зависимасть", {}, 89}, {"сила", {}, 87}, {"тока", {}, 96}},
+                     BlockKind::Heading, 0, true};
+    const std::string text = "3. Зависимость силы тока";
+    EXPECT_FALSE(confirmProse(heading, text, "3. Зависимость силы поля"));
+    EXPECT_FALSE(confirmProse(heading, "4. Зависимость силы тока", "4. Зависимость силы тока"));
+    EXPECT_FALSE(confirmProse(heading, "3. Зависимость X тока", "3. Зависимость X тока"));
+    EXPECT_EQ(heading.words[1].text, "Зависимасть");
+    EXPECT_TRUE(confirmProse(heading, text, text));
+    EXPECT_EQ(blockText(heading), text);
+    OcrBlock body{{{"B"}, {"описании", {}, 96}, {"процесса", {}, 96}}};
+    const std::string prefix = "В описании процесса";
+    EXPECT_TRUE(confirmProse(body, prefix, prefix));
+    body.words[0].text = "B";
+    body.words[0].kind = WordKind::Formula;
+    EXPECT_FALSE(confirmProse(body, prefix, prefix));
+    body.words[0].kind = WordKind::Text;
+    body.words[0].text = "BBC";
+    EXPECT_FALSE(confirmProse(body, prefix, prefix));
+    body.words[0].text = "B";
+    EXPECT_FALSE(confirmProse(body, "В равна пяти", "В равна пяти"));
 }

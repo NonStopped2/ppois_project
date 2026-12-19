@@ -651,6 +651,19 @@ def confirmed_literals(value, context, crop, independent):
     return False
 
 
+def printed_percent(crop, ink, slash, number):
+    """Check all digits and punctuation together with the percent glyph."""
+    x, width, _ = slash
+    groups = ink_columns(ink)
+    pos = next((i for i, (a, b) in enumerate(groups) if a <= x and b >= x+width), None)
+    if pos is None or pos < len(number):
+        return False
+    left, right = groups[pos-len(number)][0], groups[pos][1]
+    _, y, _, h = cv2.boundingRect(ink[:, left:right])
+    patch = np.asarray(crop.convert("L"))[y:y+h, left:right]
+    return normalize(local_token(patch, "eng", "7")) == normalize(number) + "%"
+
+
 def checked_percentage(value, context, crop):
     """Check a numerical percentage against the printed precision and prose OCR.
 
@@ -673,7 +686,9 @@ def checked_percentage(value, context, crop):
         return ""
     power = int(powers[1]) + (-1 if powers[2] == "-" else 1) * int(powers[3] or powers[4] or 0)
     hints = re.findall(r"(?<![0-9.,])([0-9]+(?:[.,][0-9]+)?)\s*%", context)
-    if list(map(normalize, hints)) != ["100", normalize(parts[4])]:
+    expected = ["100", normalize(parts[4])]
+    # Never override an explicit, conflicting percentage in the text layer.
+    if hints and list(map(normalize, hints)) != expected:
         return ""
     result = Decimal(parts[4].replace(",", "."))
     with localcontext() as ctx:
@@ -694,6 +709,9 @@ def checked_percentage(value, context, crop):
             slashes.append((x,w,h))
     if len(slashes) != 2:
         return ""
+    if not hints and not all(printed_percent(crop, ink, sign, number)
+                             for sign, number in zip(sorted(slashes), expected)):
+        return ""
     x,w,h = max(slashes)
     if crop.width-(x+w) > .4*h or any(u >= x+w and b > .25*h for u,v,a,b,_ in shapes):
         return ""
@@ -711,6 +729,16 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
         # product has an isolated dot, not a dash, before the final number.
         expected = re.search(r"(\d+)\s*%[.,]?\s*$", context)[1]
         left, eq, right = context.partition("=")
+        # A detached quote can be the two diagonal marks of a hat.
+        # Verify the full percentage independently before ignoring it.
+        if right.lstrip().startswith(("“", "‘", "’")) and single_equals(crop):
+            ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 1,
+                                cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+            groups = ink_columns(ink)
+            if value.endswith((".", ",")):
+                groups = groups[:-1]
+            if groups and printed_percent(crop, ink, (groups[-1][0], 1, 0), expected):
+                right = right.lstrip()[1:]
         if (eq and value.count("=") == 1 and "⟦" in value and "̂" in value
                 and re.fullmatch(r"\s*[\w(]{1,3}\s*[-·.]\s*"+expected+r"\s*%[.,]?\s*", right)
                 and re.fullmatch(r"\s*\w\(\w\)\s*", left)

@@ -57,6 +57,25 @@ class WorkerTests(unittest.TestCase):
             reader.pix_pass.side_effect = ["q=|r+s|", "q=|r-s|"]
             self.assertFalse(reader.continuation(blank, "", None))
 
+    def test_isolated_percent_quantities_need_both_visible_numbers(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (500, 94), 255)
+        draw = ImageDraw.Draw(sample)
+        for x in (248, 469):
+            draw.line((x+22, 24, x, 57), fill=0, width=3)
+            for dx in (15, 33, 50):
+                draw.rectangle((x-dx, 27, x-dx+7, 57), fill=0)
+        draw.rectangle((446, 53, 448, 59), fill=0)
+        value = "β₄=⟦2∕5⟧·10⁻²⁺¹·100%₀≈4,0%₀"
+        check = worker["checked_percentage"]
+        with patch.dict(check.__globals__, {"local_token": Mock(side_effect=["100%", "4,0%"])}):
+            self.assertEqual(check(value, "1008 ... 4.07", sample), value.replace("₀", ""))
+        for bad in (["100%", "4,1%"], ["100%", "4,00%"], ["10%", "4,0%"], ["100%", "40%"]):
+            with patch.dict(check.__globals__, {"local_token": Mock(side_effect=bad)}):
+                self.assertFalse(check(value, "1008 ... 4.07", sample))
+        with patch.dict(check.__globals__, {"local_token": Mock(return_value="100%")}):
+            self.assertFalse(check(value, "100% ... 4.1%", sample))
+
     def test_percentage_checks_rounding_and_visual_slashes(self):
         from PIL import ImageDraw
         sample = Image.new("L", (400, 90), 255)

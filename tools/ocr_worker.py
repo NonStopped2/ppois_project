@@ -659,6 +659,105 @@ def verified_tens(value, context, crop, independent=False):
                                    for x,y,w in bars for u,v,a,b,_ in stats))
 
 
+def raised_digit(gray, exponent):
+    """Read the isolated top right of a hatted base, never infer a power."""
+    mask = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    h, w = mask.shape
+    if h < 30 or not .65*h < w < 1.35*h:
+        return False
+    # The hat can touch the raised digit, but the variable below must
+    # end before it. The upper right region may not extend to baseline.
+    lower = mask[h//2:]
+    x, _, width, _ = cv2.boundingRect(lower)
+    cut = max(x + width, round(.58*w))
+    if not .48*w < cut < .74*w or not mask[:h//4, :cut].any():
+        return False
+    a, y, width, height = cv2.boundingRect(mask[:,cut:])
+    if y > .15*h or not .32*h < height < .6*h or not .42*height < width < height:
+        return False
+    patch = gray[y:y+height, cut+a:cut+a+width]
+    digit = exponent.translate(str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789"))
+    return all(local_token(patch, "eng", mode, "0123456789") == digit for mode in ("7","8"))
+
+
+def literal_signs(crop, signs):
+    """Locate every isolated 1 and check the following sign in reading order."""
+    ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 1,
+                        cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    spans = ink_columns(ink)
+    seen = []
+    for (a,b), (c,d) in zip(spans, spans[1:]):
+        _, y, w, h = cv2.boundingRect(ink[:,a:b])
+        patch = ink[y:y+h,a:b]
+        if (h < 18 or not .35*h < w < .65*h or patch.mean(0).max() < .9
+                or patch[-h//5:].mean(1).max() < .8 or patch[:h//4].mean(1).max() < .35):
+            continue
+        _, r, width, height = cv2.boundingRect(ink[:,c:d])
+        sign = ink[r:r+height,c:d]
+        if not .7*h < width < 1.25*h or sign.mean(1).max() < .75:
+            return False
+        if height < .2*h and sign.mean() > .65:
+            seen.append("−")
+        elif .65*h < height < 1.2*h and sign.mean(0).max() > .8:
+            seen.append("+")
+        else:
+            return False
+    return signs == seen
+
+
+def checked_absolute_terms(value, context, crop):
+    if crop is None or "̂" not in value or "|" not in value or re.search(r"\d{2}", context):
+        return False
+    # The two formula views must also agree with the printed powers,
+    # absolute-value bars and all signed ones in the original pixels.
+    hint = context.translate(str.maketrans("-—–", "−−−"))
+    terms = re.findall(r"(?<!\d)(\d+)\s*([+−])", hint)
+    if not terms or terms != re.findall(r"(\d+)([+−])", value) or not visible_ones(value, crop):
+        return False
+    gray = np.asarray(crop.convert("L"))
+    ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    stats = cv2.connectedComponentsWithStats(ink)[2][1:]
+    signs = [op for _,op in terms]
+    if (len(terms) >= 3 and value.count("|") >= 6 and value.count("=") == 1
+            and "=|1" in value and "⟦" not in value and hint.count("=") == 1):
+        bars = [x for x,y,w,h,_ in stats if h > .48*crop.height and h > 7*w]
+        if len(bars) != value.count("|") or not literal_signs(clean_crop(crop), signs):
+            return False
+        # The relation is itself two strokes, distinct from a single angle.
+        for x,y,w,h,_ in stats:
+            if .28*crop.height < h < .5*crop.height and .8*h < w < 1.35*h and x > .2*crop.width:
+                sign = edge_inequality(crop.crop((x-5,0,crop.width, crop.height)))
+                if sign and sign in value and sign.translate(str.maketrans("≤≥","<>")) in hint:
+                    return True
+        return False
+    power = re.search(r"∕[a-zA-Z]̂([⁰¹²³⁴⁵⁶⁷⁸⁹])·\|1[+−]", value)
+    lines = [(x,y,w,h) for x,y,w,h,_ in stats if w > crop.height and w > 8*h]
+    if (not power or len(lines) != 1 or len(terms) != 1 or value.count("⟦") != 1
+            or value[0] not in "≤≥" or edge_inequality(crop) != value[0]):
+        return False
+    if any(w > .13*crop.height and w > 3*h and w < crop.height and area > .65*w*h
+           for x,y,w,h,area in stats):
+        return False
+    x,y,w,h = lines[0]
+    bottom = gray[y+h:,x:x+w]
+    mask = ink[y+h:,x:x+w]
+    spans = ink_columns(mask)
+    if len(spans) < 6:
+        return False
+    a,b = spans[0]
+    _,top,_,height = cv2.boundingRect(mask[:,a:b])
+    c,d = spans[1]
+    _,r,ww,hh = cv2.boundingRect(mask[:,c:d])
+    if not (.08*height < hh < .2*height and .7*hh < ww < 1.5*hh and top+.3*height < r < top+.75*height):
+        return False
+    for a1,b1 in (spans[2],spans[-1]):
+        _,_,bw,bh = cv2.boundingRect(mask[:,a1:b1])
+        if bh < height or bh < 7*bw:
+            return False
+    return (literal_signs(Image.fromarray(bottom), signs) and
+            raised_digit(bottom[top:top+height,a:b], power[1]))
+
+
 def confirmed_literals(value, context, crop, independent):
     if verified_tens(value, context, crop, independent):
         return True
@@ -899,6 +998,7 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
         numbers = [v.replace(",", "," if "," in old else ".")
                    for v, old in zip(predicted, numbers)]
         verified = True
+    literals_checked = False
     if predicted:
         if seen != predicted and not verified:
             return ""
@@ -912,7 +1012,9 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
         return ""
     elif re.search("[0-9]", value):
         digits = re.findall("[0-9]+", value)
-        if digits != re.findall("[0-9]+", context) and not fraction_checked and not (
+        if paired and digits != re.findall("[0-9]+", context) and digits == ["1"] * len(digits):
+            literals_checked = checked_absolute_terms(value, context, crop)
+        if digits != re.findall("[0-9]+", context) and not fraction_checked and not literals_checked and not (
                 paired and (verified_symbols(value, context, crop, independent) or
                             confirmed_literals(value, context, crop, independent))):
             # In noisy absolute values OCR can turn variables into digits.
@@ -937,6 +1039,9 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
                 and verified_symbols(value, context, crop, independent)):
             count += 1
         if len(visible) > count and not verified:
+            if (symbol == "−" and literals_checked and "⟦" in value and len(visible) == 1
+                    and "−" not in value and re.search(r"[a-zA-Z]\s*[-−]\s*1\s*\+", context)):
+                continue
             if symbol == "−" and paired and verified_dot_chain(value, context, crop):
                 continue
             return ""

@@ -14,6 +14,40 @@ worker = runpy.run_path(str(script))
 
 
 class WorkerTests(unittest.TestCase):
+    def test_isolated_superscript_needs_a_lower_variable_and_matching_readings(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (52, 48), 255)
+        draw = ImageDraw.Draw(sample)
+        draw.line((2,9,15,1,25,9), fill=0, width=3)
+        draw.line((4,16,24,46), fill=0,width=5)
+        draw.line((24,16,4,46), fill=0,width=5)
+        draw.line((34,3,48,3,35,22,49,22),fill=0,width=3)
+        check = worker["raised_digit"]
+        with patch.dict(check.__globals__, {"local_token": Mock(side_effect=["2","2"])}):
+            self.assertTrue(check(worker["np"].asarray(sample), "²"))
+        with patch.dict(check.__globals__, {"local_token": Mock(side_effect=["2","3"])}):
+            self.assertFalse(check(worker["np"].asarray(sample), "²"))
+        draw.line((46,20,46,46), fill=0,width=3)
+        with patch.dict(check.__globals__, {"local_token": Mock(return_value="2")}):
+            self.assertFalse(check(worker["np"].asarray(sample), "²"))
+
+    def test_anchored_literal_signs_require_ink_and_match_order(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (460, 84), 255)
+        draw = ImageDraw.Draw(sample)
+        for x in (25,174,320):
+            draw.rectangle((x,20,x+3,55),fill=0)
+            draw.rectangle((x-6,52,x+9,55),fill=0)
+            draw.rectangle((x-6,20,x+2,23),fill=0)
+            draw.rectangle((x+35,35,x+64,38),fill=0)
+        check = worker["literal_signs"]
+        self.assertFalse(check(sample, ["+","−","−"]))
+        draw.rectangle((73,22,76,51),fill=0)
+        self.assertTrue(check(sample, ["+","−","−"]))
+        self.assertFalse(check(sample, ["−","+","−"]))
+        draw.rectangle((378,18,381,55),fill=0)
+        self.assertFalse(check(sample, ["+","−","−"]))
+
     def test_merged_quotient_needs_original_digits_and_independent_percent(self):
         reader = worker["Reader"]()
         sample = Image.new("L", (340, 70), 255)

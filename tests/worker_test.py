@@ -121,6 +121,50 @@ class WorkerTests(unittest.TestCase):
         draw.rectangle((316, 29, 329, 50), fill=0)
         self.assertIs(worker["without_pointer"](sample), sample)
 
+    def test_paired_assignments_need_two_real_equalities_and_two_pm_signs(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (540, 60), 255)
+        draw = ImageDraw.Draw(sample)
+        value = r"p=\hat{p}\pm A(\hat{p}),q=\hat{q}\pm A(\hat{q})"
+        vote = worker["consensus"]
+        for x in (45, 296):
+            for y in (22, 32):
+                draw.rectangle((x, y, x+25, y+2), fill=0)
+            draw.rectangle((x+87, 16, x+90, 43), fill=0)
+            draw.rectangle((x+75, 28, x+102, 31), fill=0)
+        hint = "p=p+A(p), q=q-=A(q)"
+        self.assertFalse(vote([value]*3, hint, sample, pix_count=2))
+        for x in (45, 296):
+            draw.rectangle((x+75, 43, x+102, 46), fill=0)
+        self.assertFalse(vote([value]*2, hint, sample, pix_count=2))
+        self.assertEqual(vote([value]*3, hint, sample, pix_count=2), "p=p̂±A(p̂),q=q̂±A(q̂)")
+        self.assertFalse(vote([value]*3, hint+"=0", sample, pix_count=2))
+        draw.rectangle((196, 25, 222, 28), fill=0)
+        self.assertFalse(vote([value]*3, hint, sample, pix_count=2))
+
+    def test_delta_after_plus_minus_is_not_a_zero(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (180, 62), 255)
+        draw = ImageDraw.Draw(sample)
+        for x in (4, 25, 45, 154):
+            draw.rectangle((x, 13, x+5, 48), fill=0)
+        draw.rectangle((69, 13, 72, 48), fill=0)
+        draw.rectangle((64, 45, 77, 48), fill=0)
+        draw.rectangle((100, 14, 103, 44), fill=0)
+        draw.rectangle((88, 27, 115, 30), fill=0)
+        draw.rectangle((88, 44, 115, 47), fill=0)
+        draw.ellipse((124, 9, 144, 48), outline=0, width=4)
+        check = worker["verified_symbols"]
+        self.assertFalse(check("u=(1±δ)", "(1-0)", sample, True))
+        draw.rectangle((124, 9, 144, 48), fill=255)
+        draw.ellipse((124, 28, 142, 48), outline=0, width=5)
+        draw.line([(144, 11), (134, 11), (134, 19), (140, 32)], fill=0, width=5)
+        self.assertTrue(check("u=(1±δ)", "(1-0)", sample, True))
+        self.assertFalse(check("u=(1±δ)", "(1-0)", sample, False))
+        self.assertFalse(check("u=(1±δ)", "(1-8)", sample, True))
+        draw.rectangle((88, 44, 115, 47), fill=255)
+        self.assertFalse(check("u=(1±δ)", "(1-0)", sample, True))
+
     def test_extra_equals_requires_both_engines_and_visible_plus_minus(self):
         from PIL import ImageDraw
         sample = Image.new("L", (240, 60), 255)

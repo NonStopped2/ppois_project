@@ -283,6 +283,7 @@ def verified_symbols(value, context, crop, independent):
     # A missing zero in a simple comparison needs both decoders. Do not
     # override a different number, a sign or a contradictory inequality.
     condition = re.fullmatch(r"[a-zA-Z]̂?([<>])0[.,]?", value)
+    delta_hint = False
     hatted_condition = False
     if condition:
         opposite = ">" if condition[1] == "<" else "<"
@@ -300,6 +301,14 @@ def verified_symbols(value, context, crop, independent):
         if not anchors or len(anchors) != len(re.findall(r"[01]", value)):
             return False
         hints = re.findall(r"\(\s*(\d+)\s*([+−±-]?)", context.replace("-", "−"))
+        # OCR can read a lower-case delta as zero and leave only one
+        # horizontal stroke of ±. Verify the whole glyph sequence below.
+        delta_hint = (independent and anchors == ["±"] and hints == [("1", "−")]
+                      and "(1±δ)" in value and re.findall(r"\d+", context) == ["1", "0"]
+                      and re.search(r"\(\s*1\s*[-−]\s*0\s*\)", context)
+                      and count_plus_minus(crop) == 1)
+        if delta_hint:
+            hints = [("1", "±")]
         if (independent and anchors == ["±"] and hints[:1] == [("1", "+")]
                 and count_plus_minus(crop) == 1 and not re.search(r"\d{2,}", context)):
             # An OCR plus may lack the lower stroke. Still validate every
@@ -338,6 +347,19 @@ def verified_symbols(value, context, crop, independent):
     symbols = value.replace("̂", "")
     if len(spans) != len(symbols):
         return False
+    if delta_hint:
+        # A bent stem in the upper right, then a loop in the lower half.
+        # An oval extends to the upper left and has no central stem.
+        a, b = spans[symbols.index("±δ") + 1]
+        patch = mask[:, a:b]
+        _, y, w, h = cv2.boundingRect(patch)
+        if h < .45*crop.height or not .3*h < w < .85*h:
+            return False
+        glyph = cv2.resize(patch[y:y+h].astype("float32"), (9,12), interpolation=cv2.INTER_AREA)
+        if (glyph[:4,:3].mean() > .1 or glyph[:2,6:].mean() < .4
+                or glyph[2:5,4:6].mean() < .55 or glyph[7:10,3:5].mean() > .25
+                or min(glyph[7:10,:2].mean(), glyph[7:10,6:8].mean(), glyph[-1,2:6].mean()) < .4):
+            return False
     if hatted_condition:
         left, right = spans[0]
         body = mask[:, left:right]
@@ -520,6 +542,17 @@ def single_equals(crop):
 
 def verified_pm_assignment(value, context, crop):
     """A plus-minus bottom stroke can be counted as an extra equals sign."""
+    if (crop is not None and context.count("=") == 3 and not re.search(r"\d{2,}|=\s*\d+\s*$", context)
+            and re.fullmatch(r"([a-zA-Z])=\1̂±([A-ZΑ-Ω])\(\1̂\),([a-zA-Z])=\3̂±\2\(\3̂\)[.,]?", value)
+            and count_plus_minus(crop) == 2):
+        ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 1,
+                            cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+        bars = sorted((x, y, w) for x, y, w, h, _ in cv2.connectedComponentsWithStats(ink)[2][1:]
+                      if w > 4*h and w > .3*crop.height)
+        # One aligned pair in each clause, no unmatched horizontal stroke.
+        return (len(bars) == 4 and bars[1][0] < crop.width/2 < bars[2][0]
+                and all(abs(x-u) <= 2 and abs(w-v) <= 3 and .18*w < abs(y-z) < .5*w
+                        for (x,y,w), (u,z,v) in (bars[:2], bars[2:])))
     if (crop is None or not re.fullmatch(r"([a-zA-Z])=\1̂±[Α-Ωa-zA-Z][.,]?", value)
             or not re.fullmatch(r"[\s=—−-]*==[\s=—−-]*[А-ЯA-Z]{1,3}\s*[.,]?\s*", context)
             or count_plus_minus(crop) != 1):
@@ -824,6 +857,10 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
         if (symbol == "+" and votes >= 3 and "±" in value
                 and count_plus_minus(crop) == value.count("±")):
             count += value.count("±")
+        if (symbol == "−" and independent and "(1±δ)" in value
+                and re.search(r"\(\s*1\s*[-−]\s*0\s*\)", context)
+                and verified_symbols(value, context, crop, independent)):
+            count += 1
         if len(visible) > count and not verified:
             return ""
     return value

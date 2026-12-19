@@ -228,6 +228,30 @@ void retryInline(OcrResult& out, const std::vector<cv::Rect>& proposals, const c
 
 // Geometry has already had its turn. Never overwrite confirmed formulas or
 // headings. A detector hit is a location, not evidence for a transcription.
+bool isProsePrefix(const OcrBlock& line) {
+    if (line.kind != BlockKind::Body || line.light || line.words.size() < 3)
+        return false;
+    const auto& w = line.words.front();
+    if (w.kind != WordKind::Text || w.confidence < 90 || !w.exponent.empty() || !w.suffix.empty() ||
+        (w.text != "В" && w.text != "С" && w.text != "К" && w.text != "О"))
+        return false;
+    // Keep an already confident Cyrillic preposition. A detector hit over
+    // this word alone cannot distinguish it from a Latin math variable.
+    for (size_t i : {1u, 2u}) {
+        const auto& next = line.words[i];
+        if (next.kind != WordKind::Text || next.confidence < 85 || next.text.size() < 8 ||
+            !next.exponent.empty() || !next.suffix.empty() || next.text.size() % 2)
+            return false;
+        for (size_t j = 0; j < next.text.size(); j += 2) {
+            unsigned char hi = next.text[j], lo = next.text[j+1];
+            if (!((hi == 0xd0 && lo >= 0xb0 && lo <= 0xbf) ||
+                  (hi == 0xd1 && ((lo >= 0x80 && lo <= 0x8f) || lo == 0x91))))
+                return false;
+        }
+    }
+    return true;
+}
+
 void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, const cv::Mat& gray,
                      LocalModels& models, tesseract::TessBaseAPI& api, FormulaRegions* trace) {
     retryInline(out, proposals, gray, models, api);
@@ -351,7 +375,7 @@ void recoverDetected(OcrResult& out, const std::vector<cv::Rect>& proposals, con
             if (conflict)
                 break;
         }
-        if (conflict)
+        if (conflict || (target && first == 0 && last == 1 && isProsePrefix(*target)))
             continue;
         // Preserve prose punctuation (a dash before a decimal is not a negative sign).
         if (hint.find("—") != std::string::npos || hint.find("–") != std::string::npos)

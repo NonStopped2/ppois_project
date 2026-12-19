@@ -98,3 +98,16 @@ TEST(TesseractOcrEngine, LimitsRepeatedHeadingReadsToSmallCyrillicCorrections) {
     body.words[0].text = "B";
     EXPECT_FALSE(confirmProse(body, "В равна пяти", "В равна пяти"));
 }
+
+TEST(TesseractOcrEngine, PreservesConfidentCyrillicPrefixBeforeMathDetection) {
+    OcrBlock line{{{"С", {}, 97}, {"этого", {}, 92}, {"момента", {}, 93}}};
+    EXPECT_TRUE(isProsePrefix(line));
+    line.words.front().text = "C";
+    EXPECT_FALSE(isProsePrefix(line));
+    line.words.front().text = "С";
+    line.words[1].kind = WordKind::Formula;
+    EXPECT_FALSE(isProsePrefix(line));
+    line.words[1].kind = WordKind::Text;
+    line.words[2].text = "OCR";
+    EXPECT_FALSE(isProsePrefix(line));
+}

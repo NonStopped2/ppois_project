@@ -19,6 +19,7 @@ struct FormulaRegion {
 using FormulaRegions = std::vector<FormulaRegion>;
 
 std::optional<std::vector<cv::Rect>> detectFormulas(const cv::Mat& color, cv::Size size, LocalModels&);
+bool isProsePrefix(const OcrBlock& line);
 void recoverDetected(OcrResult&, const std::vector<cv::Rect>& proposals, const cv::Mat& gray, LocalModels&,
                      tesseract::TessBaseAPI&, FormulaRegions* trace = nullptr);
 void recoverPanels(OcrResult&, const cv::Mat& color, const cv::Mat& gray, LocalModels&,

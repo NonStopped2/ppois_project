@@ -14,6 +14,23 @@ worker = runpy.run_path(str(script))
 
 
 class WorkerTests(unittest.TestCase):
+    def test_merged_quotient_needs_original_digits_and_independent_percent(self):
+        reader = worker["Reader"]()
+        sample = Image.new("L", (340, 70), 255)
+        read = reader.merged_quotient
+        for equation, hint, expected in [
+            ("1.5/6=0.25", "(25%).", True), ("1,5/6=0,25", "(25%)", True),
+            ("1.5/6=0.26", "(26%)", False), ("1.5/6=0.25", "(2.5%)", False),
+            ("1.5/0=0.25", "(25%)", False), ("1.5/6=0.25", "(25)", False),
+        ]:
+            with patch.dict(read.__globals__, {"local_token": Mock(return_value=equation)}):
+                reader.pix_pass = Mock(return_value=equation)
+                self.assertEqual(read(sample, hint), equation if expected else "")
+        with patch.dict(read.__globals__, {"local_token": Mock(return_value="1.5/6=0.25")}):
+            for bad in ("1.5/6=0.250", "1.5/6=0.26", "", "1.5/6"):
+                reader.pix_pass = Mock(side_effect=["1.5/6=0.25", bad])
+                self.assertFalse(read(sample, "(25%)"))
+
     def test_derivation_needs_all_dots_and_no_unpaired_minus(self):
         from PIL import ImageDraw
         sample = Image.new("L", (800, 140), 255)

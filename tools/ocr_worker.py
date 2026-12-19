@@ -1358,6 +1358,33 @@ class Reader:
             self.secondary = False
             return ""
 
+    def merged_quotient(self, crop, hint):
+        """Check an entire decimal quotient after neighbouring review crops merge."""
+        from decimal import Decimal, localcontext
+        percent = re.fullmatch(r"\((\d{1,8}(?:[.,]\d{1,8})?)%\)[.,;]?", hint)
+        if not percent or self.window != 120 or crop.width < 3*crop.height:
+            return ""
+        token = local_token(np.asarray(crop.convert("L")), "eng", "7", "0123456789.,/=")
+        decimal = r"(\d{1,10}[.,]\d{1,10})"
+        terms = re.fullmatch(decimal + r"/(\d{1,10})=" + decimal, token)
+        if not terms:
+            return ""
+        # Arithmetic is a veto. Neither the quotient nor the side annotation
+        # can supply a missing decimal separator or digit.
+        with localcontext() as ctx:
+            ctx.prec = 48
+            a,b,c,p = (Decimal(v.replace(",", ".")) for v in (*terms.groups(), percent[1]))
+            if not b or b*c != a or c*100 != p:
+                return ""
+        alternate = scaled(deskew(crop))
+        if alternate.size == crop.size:
+            return ""
+        for image in (crop, alternate):
+            raw = self.pix_pass(image, 16, None)
+            if "".join(raw.split()).replace(",", ".") != token.replace(",", "."):
+                return ""
+        return token
+
     def segmented(self, crop, hint, cuts, deadline=None):
         # Each part must survive two independent image preparations.
         parts = []
@@ -1656,6 +1683,8 @@ def propose(context, result):
 def recognize(reader, mode, meta, png):
     with Image.open(io.BytesIO(png)) as image:
         if image.width * image.height <= 1200000:
+            if mode == b"Q":
+                return reader.merged_quotient(image.convert("L"), meta.decode("utf-8"))
             if mode == b"D":
                 return reader.detect(image)
             if mode == b"S" and reader.detector is not None:

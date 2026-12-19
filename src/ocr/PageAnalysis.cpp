@@ -1589,6 +1589,24 @@ void analyzePage(OcrResult& out, const ProcessedImage& page, tesseract::TessBase
     }
     prune(out.blocks);
     resolveDisplayRows(out, gray);
+    // After two adjacent review boxes are reunited, the original pixels
+    // may now contain the complete quotient. Keep its annotation separate.
+    for (auto& line : out.blocks) {
+        for (size_t j = 1; models && models->enabled() && j < line.words.size(); ++j) {
+            auto& word = line.words[j-1];
+            const auto& next = line.words[j];
+            if (word.kind != WordKind::Review || word.reason != "contiguous original review span" ||
+                next.kind != WordKind::Text || next.text.find("%)") == std::string::npos ||
+                next.text.front() != '(' || box(next).x < box(word).br().x ||
+                box(next).x - box(word).br().x > box(word).height ||
+                std::abs(center(box(next)) - center(box(word))) > box(word).height * .4)
+                continue;
+            auto value = models->read('Q', gray(pad(box(word), 3, gray.size())), next.text);
+            if (!value.empty() && value.find_first_not_of("0123456789.,/=") == std::string::npos &&
+                std::count(value.begin(), value.end(), '=') == 1 && std::count(value.begin(), value.end(), '/') == 1)
+                word = {value, word.bounds, 95, WordKind::Formula, {}, {}, {}, "formula OCR agreement"};
+        }
+    }
     protectInlineMath(out, gray, models);
     out.text.clear();
     for (auto& l : out.blocks) {

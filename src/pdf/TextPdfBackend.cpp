@@ -547,7 +547,7 @@ class PageWriter {
                     } else
                         text += (w.subscript ? "_{" : "^{") + w.exponent + "}";
                 }
-                if (notes_ && w.kind == WordKind::Formula && term.size() < 35) {
+                if (notes_ && w.kind == WordKind::Formula && g_utf8_strlen(term.c_str(), -1) < 35) {
                     style(pango_attr_allow_breaks_new(false), mathStart);
                 }
             }

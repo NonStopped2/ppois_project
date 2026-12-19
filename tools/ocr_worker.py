@@ -1338,7 +1338,7 @@ def chunks(crop, cuts):
 
 
 class PixReader:
-    """Formula recognizer. Only load the pinned, local, non-KV ONNX pair."""
+    """Formula recognizer. Use the local decoder, optionally with a per-image KV cache."""
     def __init__(self, path):
         from tokenizers import Tokenizer
         opts = ort.SessionOptions()
@@ -1700,7 +1700,7 @@ class Reader:
             return ""
         return consensus(readings, hint, crop)
 
-    def line(self, crop, context, heading=False):
+    def line(self, crop, context, heading=False, prose=False):
         if self.text is None:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 1
@@ -1718,6 +1718,13 @@ class Reader:
         ids = scores.argmax(axis=-1)
         kept = [(self.chars[j], float(scores[i, j])) for i, j in enumerate(ids)
                 if j and (not i or j != ids[i - 1])]
+        if prose:
+            # One uncertain word may contaminate the reading of the whole
+            # line. Require independent margins and unchanged context in C++.
+            ink = [score for c, score in kept if c.strip()]
+            if ink and min(ink) >= .72 and sum(ink) / len(ink) >= .94:
+                return prose_repair(context, "".join(c for c, _ in kept))
+            return ""
         if heading:
             text = "".join(c for c, _ in kept).strip()
             scores = [p for c, p in kept if c.strip()]
@@ -1735,6 +1742,47 @@ class Reader:
         if not kept or min((p for c, p in kept if c.strip()), default=0) < .88:
             return ""
         return propose(context, "".join(c for c, _ in kept))
+
+
+def prose_repair(context, result):
+    """Return one bounded repair. Never rebuild a formula or infer a number."""
+    old = context.split()
+    # OCR often omits the space after a comma. Only restore it between words.
+    new = re.sub(r"(?<=[а-яё]),(?=[а-яё])", ", ", result).split()
+    if not any(re.search("[а-яё]{3,}", w) for w in old):
+        return ""
+    # A fused group inside a list of single digits. All other tokens,
+    # including punctuation and the leading two digits, must be identical.
+    for i in range(2, len(old)):
+        if not (re.fullmatch(r"\(?[0-9],", old[i-2]) and re.fullmatch(r"[0-9],", old[i-1])):
+            continue
+        if new[:i] != old[:i] or len(new) < i+3 or new[i+1] != "и":
+            continue
+        a, b = new[i], new[i+2]
+        if not (re.fullmatch("[0-9]", a) and re.fullmatch(r"[0-9]\)?[.,;:]?", b)):
+            continue
+        token = old[i].replace("З", "3")
+        if new[i+3:] == old[i+1:] and token in (a+"и"+b, a+"."+a+b):
+            return f"{i} 1 {a} и {b}"
+        if token == a+"и" and old[i+1:] == new[i+2:]:
+            return f"{i} 1 {a} и"
+    # Two adjacent words misread entirely as uppercase Latin glyphs
+    # (occasionally with a leading digit) in lower-case Russian prose.
+    if len(new) != len(old):
+        return ""
+    changes = [i for i, pair in enumerate(zip(old, new)) if pair[0] != pair[1]]
+    if len(changes) != 2 or changes[1] != changes[0]+1:
+        return ""
+    i, j = changes
+    if not i or j+1 == len(old) or not all(re.search("[а-яё]", old[k]) for k in (i-1, j+1)):
+        return ""
+    if not all(re.fullmatch(r"[0-9A-Z][A-Z]{2,19}", old[k]) and
+               re.fullmatch("[а-яё]{3,20}", new[k]) and len(old[k]) == len(new[k])
+               for k in (i, j)):
+        return ""
+    if not any(w[0].isdigit() for w in old[i:j+1]):
+        return ""
+    return f"{i} 2 {new[i]} {new[j]}"
 
 
 def enumeration_pair(context, result):
@@ -1788,6 +1836,8 @@ def propose(context, result):
 def recognize(reader, mode, meta, png):
     with Image.open(io.BytesIO(png)) as image:
         if image.width * image.height <= 1200000:
+            if mode == b"P":
+                return reader.line(image, meta.decode("utf-8"), prose=True)
             if mode == b"Q":
                 return reader.merged_quotient(image.convert("L"), meta.decode("utf-8"))
             if mode == b"D":

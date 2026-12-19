@@ -271,6 +271,45 @@ TEST(PageAnalysis, KeepsPrintedBarBesideProseButRemovesShadedFrame) {
     EXPECT_NE(analyze({body}, im, true).text.find("|"), std::string::npos);
 }
 
+TEST(PageAnalysis, KeepsShortVerticalStrokeUnlessFrameContinuesOutsideTheLine) {
+    cv::Mat im(1000, 1400, CV_8UC3, cv::Scalar::all(235));
+    OcrBlock body{{word("Count", 1000, 420), word("is", 1100, 420), word("|", 1270, 420, 10, 52)}};
+    im(cv::Rect(1270, 420, 10, 32)).setTo(cv::Scalar::all(155));
+    EXPECT_NE(analyze({body}, im, true).text.find('|'), std::string::npos);
+    im(cv::Rect(1270, 340, 10, 186)).setTo(cv::Scalar::all(155));
+    EXPECT_EQ(analyze({body}, im, true).text, "Count is\n");
+    body.words.back().kind = WordKind::Formula;
+    EXPECT_NE(analyze({body}, im, true).text.find('|'), std::string::npos);
+}
+
+TEST(PageAnalysis, DetachedPointerDependsOnShapeRatherThanOcrSpelling) {
+    cv::Mat im(1000, 1400, CV_8UC3, cv::Scalar::all(235));
+    cv::Mat icon(12, 10, CV_8UC3, cv::Scalar::all(218));
+    cv::line(icon, {0, 0}, {0, 10}, cv::Scalar::all(145));
+    cv::line(icon, {1, 0}, {9, 7}, cv::Scalar::all(142));
+    cv::line(icon, {0, 9}, {8, 9}, cv::Scalar::all(141));
+    cv::line(icon, {3, 10}, {6, 11}, cv::Scalar::all(143));
+    cv::resize(icon, im(cv::Rect(900, 600, 20, 36)), {20, 36}, 0, 0, cv::INTER_NEAREST);
+    OcrBlock fragment{{{"?s", {900, 600, 20, 36}, 43}}};
+    OcrBlock body{{word("Valid", 200, 190)}};
+    EXPECT_EQ(analyze({body,fragment}, im, true).text.find("?s"), std::string::npos);
+    im.setTo(cv::Scalar::all(235));
+    cv::ellipse(im, {910,618}, {9,15}, 0, 0, 360, cv::Scalar::all(85), 2);
+    EXPECT_NE(analyze({body,fragment}, im, true).text.find("?s"), std::string::npos);
+}
+
+TEST(PageAnalysis, RejectsOnlyMarksOverRepeatedToolbarStrokes) {
+    cv::Mat page(1000, 1400, CV_8UC3, cv::Scalar::all(235));
+    OcrBlock footer{{{"a", {800, 971, 18, 19}, 58}, {"17", {1250, 971, 18, 19}, 70}}};
+    OcrBlock body{{word("Caption", 50, 450)}};
+    for (int x : {800, 950, 1100})
+        for (int y : {971, 979, 987})
+            page(cv::Rect(x, y, 18, 3)).setTo(cv::Scalar::all(135));
+    EXPECT_EQ(analyze({body,footer},page,true).text, "Caption\n17\n");
+    page(cv::Rect(1100,970,22,25)).setTo(cv::Scalar::all(235));
+    EXPECT_NE(analyze({body,footer},page,true).text.find("a 17"), std::string::npos);
+}
+
 TEST(PageAnalysis, ProjectedCursorRequiresMatchingPixels) {
     cv::Mat im(1000, 1400, CV_8UC3, cv::Scalar::all(255));
     cv::Mat pointer(12, 10, CV_8UC3, cv::Scalar::all(255));

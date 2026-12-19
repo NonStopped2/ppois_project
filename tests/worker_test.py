@@ -51,6 +51,7 @@ class WorkerTests(unittest.TestCase):
     def test_merged_quotient_needs_original_digits_and_independent_percent(self):
         reader = worker["Reader"]()
         sample = Image.new("L", (340, 70), 255)
+        reader.window = 120
         read = reader.merged_quotient
         for equation, hint, expected in [
             ("1.5/6=0.25", "(25%).", True), ("1,5/6=0,25", "(25%)", True),
@@ -303,6 +304,22 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(vote([formula]*2, "<", crop), "≤⟦x∕y⟧")
         self.assertFalse(vote([formula.replace("<", ">")]*2, ">", crop))
         self.assertFalse(check(crop.crop((0, 0, 230, 55))))
+
+    def test_prose_repairs_preserve_numbers_and_context(self):
+        repair = worker["prose_repair"]
+        self.assertEqual(repair("Список (7, 2, 1.18).", "Список (7, 2, 1 и 8)."), "3 1 1 и 8).")
+        self.assertEqual(repair("6, 1, Зи 9. Далее", "6, 1, 3 и 9. Далее"), "2 1 3 и")
+        self.assertEqual(repair("видно, 3TO CLOBO здесь", "видно,это слово здесь"),
+                         "1 2 это слово")
+        for a,b in [("Вес 3.14 кг", "Вес 3 и 4 кг"), ("1, 2, 5.57 далее", "1, 2, 5 и 8 далее"),
+                    ("вход USB LAN доступен", "вход юсб лан доступен"),
+                    ("6, 1, Зи 9. Далее", "6, 1, 3 и 8. Далее")]:
+            self.assertFalse(repair(a,b))
+
+    def test_fast_mode_does_not_infer_quotients(self):
+        reader = worker["Reader"]()
+        reader.window = 60
+        self.assertEqual(reader.merged_quotient(Image.new("L", (340,70)), "(25%)"), "")
 
     def test_list_repair_checks_context_and_digits(self):
         pair = worker["enumeration_pair"]

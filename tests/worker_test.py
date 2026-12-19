@@ -14,6 +14,49 @@ worker = runpy.run_path(str(script))
 
 
 class WorkerTests(unittest.TestCase):
+    def test_derivation_needs_all_dots_and_no_unpaired_minus(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (800, 140), 255)
+        draw = ImageDraw.Draw(sample)
+        for x in (102, 740):
+            for y in (62, 72):
+                draw.rectangle((x, y, x+32, y+3), fill=0)
+        for x in (172, 476):
+            draw.rectangle((x, 65, x+225, 69), fill=0)
+        for x,y in [(60,65), (242,38), (241,94)]:
+            draw.ellipse((x,y,x+6,y+6), fill=0)
+        check = worker["validate"]
+        candidate = "f(â·b̂)=⟦â·b̂∕|â·b̂|⟧≤⟦|â|+|b̂|∕|â|·|b̂|⟧="
+        hint = "f(a b) < (3 - 4) ="
+        self.assertFalse(check(candidate, hint, 2, sample, paired=True))
+        draw.ellipse((532,94,538,100), fill=0)
+        self.assertFalse(check(candidate, hint, 2, sample))
+        self.assertEqual(check(candidate, hint, 2, sample, paired=True), candidate)
+        draw.rectangle((286, 96, 316, 99), fill=0)
+        self.assertFalse(check(candidate, hint, 2, sample, paired=True))
+
+    def test_segmented_zero_conditions_require_crossed_bars(self):
+        from PIL import ImageDraw
+        sample = Image.new("L", (340, 70), 255)
+        draw = ImageDraw.Draw(sample)
+        for x in (12,202):
+            draw.line((x,25,x+20,51), fill=0, width=4)
+            for y in (26,38):
+                draw.rectangle((x+44,y,x+79,y+3), fill=0)
+            draw.ellipse((x+101,14,x+124,49), outline=0, width=4)
+        draw.line((202,19,213,11,224,19),fill=0,width=3)
+        draw.rectangle((158,24,177,47),fill=0)
+        check = worker["verified_nonzero"]
+        parts = ["p≠0","p̂≠0"]
+        self.assertFalse(check(parts, "p 7 O и p- 0", sample))
+        for x in (12,202):
+            draw.line((x+47,56,x+76,11),fill=0,width=4)
+        self.assertTrue(check(parts, "p 7 O и p- 0", sample))
+        self.assertFalse(check(parts, "p 7 O и p- 2", sample))
+        self.assertFalse(check(["p≠0","q̂≠0"], "p 7 O и p- 0", sample))
+        draw.line((113,33,136,33),fill=0,width=4)
+        self.assertFalse(check(parts, "p 7 O и p- 0", sample))
+
     def test_lowered_word_requires_independent_ink_and_precise_decimals(self):
         value = r"\sigma(\hat{t}_3)=\sigma+\sigma_{\mathrm{abc}}=0,5+|6,2-6,1|=0,6"
         hint = "s(t) = s + sab = 0,5 + |6,2-6,1| = 0,6"

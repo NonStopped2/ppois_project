@@ -751,6 +751,81 @@ def checked_percentage(value, context, crop):
     return clean
 
 
+def verified_dot_chain(value, context, crop):
+    """Distinguish product dots from an OCR dash in a continued derivation."""
+    if (crop is None or not value.endswith("=") or value.count("⟦") < 2 or "̂" not in value
+            or not re.search("[≤≥]", value) or value.count("·") < 2 or "−" in value
+            or re.search(r"\d", value) or re.search(r"\d{2}", context)
+            or len(re.findall(r"[-−]", context)) > value.count("·")):
+        return False
+    ink = cv2.threshold(np.asarray(crop.convert("L")), 0, 1,
+                        cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    H = crop.height
+    bars, fractions, dots = [], [], []
+    for x,y,w,h,area in cv2.connectedComponentsWithStats(ink)[2][1:]:
+        if w > 3*h and w > .1*H and area > .65*w*h:
+            if w > H:
+                fractions.append((x, x+w, y))
+            else:
+                bars.append((x,y,w))
+        if (.029*H < h < .08*H and .7*h < w < 1.5*h and area > .5*w*h
+                and x > 2 and x+w < crop.width-2 and not ink[y:y+h, x-2:x].any()
+                and not ink[y:y+h, x+w:x+w+2].any()):
+            dots.append((x,y))
+    if (len(fractions) != value.count("⟦") or len(bars) != 2*value.count("=")
+            or len(dots) != value.count("·")):
+        return False
+    bars.sort()
+    if any(abs(x-u) > 2 or abs(w-v) > 3 or not .18*w < abs(y-z) < .5*w
+           for (x,y,w), (u,z,v) in zip(bars[::2], bars[1::2])):
+        return False
+    # Account for the location of each dot above or below a fraction bar.
+    for (a,b,y), (top,bottom) in zip(sorted(fractions), re.findall(r"⟦([^∕]+)∕([^⟧]+)⟧", value)):
+        if (sum(a < x < b and j < y for x,j in dots) != top.count("·")
+                or sum(a < x < b and j > y for x,j in dots) != bottom.count("·")):
+            return False
+    return True
+
+
+def verified_nonzero(parts, hint, crop):
+    """Two separately decoded clauses, joined by a verified Cyrillic и."""
+    if (len(parts) != 2 or not re.fullmatch(r"[a-zA-Z]≠0", parts[0])
+            or parts[1] != parts[0][0]+"̂≠0" or not re.search(r"0\s*$", hint)
+            or re.search(r"[+=<>≤≥]|\d{2}", hint)):
+        return False
+    mask = cv2.threshold(np.asarray(crop.convert("L")), 0, 1,
+                         cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    spans = ink_columns(mask)
+    if len(spans) != 7:
+        return False
+    hat = ink_columns(mask[:, spans[4][0]:spans[4][1]].T)
+    if len(hat) != 2 or hat[0][1] > .37*crop.height:
+        return False
+    for i in (1, 2):
+        glyphs = []
+        for a,b in (spans[i], spans[i+4]):
+            band = mask[:, a:b]
+            _, y, w, h = cv2.boundingRect(band)
+            patch = band[y:y+h]
+            if h < .4*crop.height or not .45*h < w < h:
+                return False
+            if i == 1:
+                rows = ink_columns((patch.mean(axis=1) > .75)[None,:])
+                top, bottom = np.where(patch[:h//5])[1], np.where(patch[-h//5:])[1]
+                if (len(rows) != 2 or not .15*h < rows[1][0]-rows[0][0] < .45*h
+                        or not len(top) or not len(bottom) or top.mean()-bottom.mean() < .32*w
+                        or not patch.any(axis=1).all()):
+                    return False
+            else:
+                contours = cv2.findContours(patch, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)[0]
+                if len(contours) != 2 or min(map(cv2.contourArea, contours)) < .18*w*h:
+                    return False
+            glyphs.append(cv2.resize(patch.astype("float32"), (24,32), interpolation=cv2.INTER_AREA))
+        if np.mean(abs(glyphs[0]-glyphs[1])) > .14:
+            return False
+    return True
+
+
 def validate(value, context, votes, crop, *, independent=False, fraction_checked=False, paired=False):
     if not value or re.search(r"[0-9][a-zA-Z]{2}", value):
         return ""
@@ -862,6 +937,8 @@ def validate(value, context, votes, crop, *, independent=False, fraction_checked
                 and verified_symbols(value, context, crop, independent)):
             count += 1
         if len(visible) > count and not verified:
+            if symbol == "−" and paired and verified_dot_chain(value, context, crop):
+                continue
             return ""
     return value
 
@@ -1316,6 +1393,8 @@ class Reader:
             joined += sign + part
         if len(joined) > 240:
             return ""
+        if mixed and verified_nonzero(parts, hint, crop):
+            return joined
         if mixed and not re.search(r"\d", hint):
             # Reject extra operators even when text OCR missed all digits.
             if any(hint.count(op) > joined.count(op) for op in ("=", "+", "−", "-")):

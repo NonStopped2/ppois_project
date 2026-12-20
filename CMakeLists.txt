@@ -30,13 +30,34 @@ if(LECTURE2PDF_WITH_TESSERACT)
     target_include_directories(lecture2pdf_processing PUBLIC include)
     target_link_libraries(lecture2pdf_processing PUBLIC opencv_core PRIVATE opencv_imgproc opencv_imgcodecs)
 
+    set(LECTURE2PDF_FONT_ROOT "/usr/share" CACHE PATH "Local font root for optional formula templates")
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    set(samples "${CMAKE_CURRENT_BINARY_DIR}/math_samples.inc")
+    if(Python3_Interpreter_FOUND)
+        add_custom_command(OUTPUT "${samples}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_atlas.py"
+                    "${LECTURE2PDF_FONT_ROOT}" "${samples}"
+            DEPENDS tools/make_atlas.py VERBATIM)
+    else()
+        file(WRITE "${samples}" "")
+    endif()
+
     add_library(lecture2pdf_tesseract
+        "${samples}"
+        src/ocr/LocalModels.cpp
+        src/ocr/DetectedFormulas.cpp
+        src/ocr/SlideRegions.cpp
+        src/ocr/FormulaRecognizer.cpp
+        src/ocr/PageAnalysis.cpp
         src/ocr/TesseractOcrEngine.cpp
         src/pdf/TextPdfBackend.cpp
         src/pdf/TesseractPdfBackend.cpp)
+    target_include_directories(lecture2pdf_tesseract PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(lecture2pdf_tesseract
         PUBLIC lecture2pdf lecture2pdf_processing PkgConfig::TESSERACT
         PRIVATE opencv_imgproc PkgConfig::PANGO)
+    add_executable(lecture2pdf_inspect examples/ocr_inspect.cpp)
+    target_link_libraries(lecture2pdf_inspect PRIVATE lecture2pdf_tesseract opencv_imgproc opencv_imgcodecs)
     add_executable(lecture2pdf_pdf_demo examples/pdf_demo.cpp)
     target_link_libraries(lecture2pdf_pdf_demo PRIVATE lecture2pdf_tesseract PkgConfig::LEPTONICA)
 endif()
@@ -92,9 +113,18 @@ if(BUILD_TESTING)
             lecture2pdf_processing lecture2pdf opencv_imgproc GTest::gtest_main)
         gtest_discover_tests(lecture2pdf_processing_tests)
 
-        add_executable(lecture2pdf_ocr_tests tests/TesseractOcrEngineTest.cpp)
+        add_executable(lecture2pdf_ocr_tests tests/TesseractOcrEngineTest.cpp tests/PageAnalysisTest.cpp)
         target_link_libraries(lecture2pdf_ocr_tests PRIVATE
             lecture2pdf_tesseract opencv_imgproc opencv_imgcodecs GTest::gtest_main)
+        if(Python3_Interpreter_FOUND)
+            set(math_fixture "${CMAKE_CURRENT_BINARY_DIR}/comparisons.png")
+            add_custom_command(OUTPUT "${math_fixture}"
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/math_fixture.py"
+                        "${LECTURE2PDF_FONT_ROOT}" "${samples}" "${math_fixture}"
+                DEPENDS tests/math_fixture.py "${samples}" VERBATIM)
+            target_sources(lecture2pdf_ocr_tests PRIVATE "${math_fixture}")
+            target_compile_definitions(lecture2pdf_ocr_tests PRIVATE MATH_FIXTURE="${math_fixture}")
+        endif()
         gtest_discover_tests(lecture2pdf_ocr_tests)
     endif()
 endif()

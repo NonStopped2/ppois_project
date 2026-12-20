@@ -6,33 +6,55 @@
 
 namespace lecture2pdf {
 
-// Pixel coordinates on the processed page, measured from its top-left corner.
+// All coordinates refer to the final page, including locally recognized words.
 struct OcrBounds {
-    int x;
-    int y;
-    int width;
-    int height;
+    int x{};
+    int y{};
+    int width{};
+    int height{};
 };
 
+enum class WordKind { Text, Formula, Review };
+enum class BlockKind { Body, Heading, Item, DisplayMath };
+
 struct OcrWord {
-    std::string text; // UTF-8
-    OcrBounds bounds;
-    float confidence; // 0 to 100
+    std::string text;
+    OcrBounds bounds{};
+    float confidence{};
+    WordKind kind = WordKind::Text;
+    std::string exponent;
+    std::string suffix;
+    std::vector<unsigned char> crop; // Owned PNG only for a review span.
+    std::string reason;
+    bool cropIncludesSuffix = false;
+    bool subscript = false;
+    // Not output text. Held only until the next display row has been read.
+    std::string pendingContinuation{};
+    bool compactCrop = false; // A single inline symbol uses the surrounding text height.
+};
+
+struct OcrBlock {
+    std::vector<OcrWord> words;
+    BlockKind kind = BlockKind::Body;
+    int column = 0;
+    bool light = false;
+    std::string drawing{}; // Optional vector paths for a confirmed display equation.
 };
 
 struct OcrResult {
-    std::string text; // UTF-8, with line breaks
+    std::string text;
     std::vector<OcrWord> words;
-    int imageWidth;
-    int imageHeight;
+    int imageWidth{};
+    int imageHeight{};
+    std::vector<OcrBlock> blocks;
+    std::string rawText;
+    int retries = 0;
+    std::vector<std::string> decisions;
 };
 
 class IOcrEngine {
-public:
+  public:
     virtual ~IOcrEngine() = default;
-
-    // A readable page without text yields an empty result. I/O and OCR failures
-    // are reported as exceptions so callers can distinguish them from blank pages.
     virtual OcrResult recognize(const std::filesystem::path& path) = 0;
 };
 

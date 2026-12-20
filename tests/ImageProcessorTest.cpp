@@ -101,9 +101,51 @@ TEST(ImageProcessor, KeepsTextOutsideFilledPanels) {
         cv::putText(page, "Conclusion and references", {120, 945},
                     cv::FONT_HERSHEY_SIMPLEX, 1.5, {}, 3);
 
+        // An empty panel is already rejected by the density filter.
+        cv::putText(page, "Example slide content", {330, 440}, cv::FONT_HERSHEY_SIMPLEX,
+                    2.0, cv::Scalar::all(shade < 128 ? 255 : 0), 5);
         const auto image = ImageProcessor{}.process(page);
 
         EXPECT_FALSE(image.perspectiveCorrected);
         EXPECT_EQ(image.pixels.size(), page.size());
     }
+}
+
+TEST(ImageProcessor, FindsSmallSlideAmongClassroomEdges) {
+    cv::Mat photo(900, 1400, CV_8UC3, cv::Scalar::all(50));
+    cv::line(photo, {0, 100}, {1399, 190}, cv::Scalar::all(175), 4);
+    cv::line(photo, {0, 720}, {1399, 760}, cv::Scalar::all(120), 6);
+    const std::array<cv::Point, 4> slide{{{450, 280}, {1005, 335}, {940, 625}, {510, 645}}};
+    cv::fillConvexPoly(photo, slide.data(), slide.size(), cv::Scalar::all(222));
+    for (int i = 0; i < 4; ++i)
+        cv::putText(photo, "Lecture Slide 123", {550, 395+45*i}, cv::FONT_HERSHEY_SIMPLEX,
+                    0.8, cv::Scalar::all(30), 2);
+    const auto fixed = ImageProcessor{}.process(photo);
+    EXPECT_TRUE(fixed.perspectiveCorrected);
+    EXPECT_LT(fixed.fullSize.cols, photo.cols / 2);
+}
+
+TEST(ImageProcessor, KeepsDarkTitleAboveBrightSlideBody) {
+    cv::Mat photo(900, 1400, CV_8UC3, cv::Scalar::all(55));
+    cv::rectangle(photo, {370, 220, 650, 80}, cv::Scalar(180, 80, 40), cv::FILLED);
+    cv::rectangle(photo, {370, 300, 650, 400}, cv::Scalar::all(224), cv::FILLED);
+    cv::putText(photo, "TITLE", {410, 275}, cv::FONT_HERSHEY_SIMPLEX, 1.5, cv::Scalar::all(255), 3);
+    cv::putText(photo, "Content", {425, 400}, cv::FONT_HERSHEY_SIMPLEX, 1.1, cv::Scalar::all(25), 3);
+    const auto fixed = ImageProcessor{}.process(photo);
+    ASSERT_TRUE(fixed.perspectiveCorrected);
+    ASSERT_NEAR(fixed.fullSize.rows, 480, 12);
+    EXPECT_LT(fixed.fullSize.at<cv::Vec3b>(25, 15)[2], 80);
+}
+
+TEST(ImageProcessor, RecoversMutedHeaderNearPhotoEdgeOnlyWithColourEvidence) {
+    cv::Mat photo(1000, 750, CV_8UC3, cv::Scalar::all(35));
+    cv::rectangle(photo, {86, 330}, {749, 830}, cv::Scalar::all(227), cv::FILLED);
+    EXPECT_FALSE(ImageProcessor{}.process(photo).perspectiveCorrected);
+    cv::rectangle(photo, {86, 217}, {749, 329}, cv::Scalar(110, 82, 83), cv::FILLED);
+    cv::putText(photo, "Lecture", {110, 275}, cv::FONT_HERSHEY_SIMPLEX, 1, cv::Scalar::all(245), 2);
+    auto slide = ImageProcessor{}.process(photo);
+    ASSERT_TRUE(slide.perspectiveCorrected);
+    EXPECT_NEAR(slide.fullSize.rows, 613, 12);
+    EXPECT_LT(slide.fullSize.at<cv::Vec3b>(20, 50)[1], 120);
+    EXPECT_GT(slide.fullSize.at<cv::Vec3b>(200, 50)[1], 200);
 }

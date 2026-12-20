@@ -1,5 +1,10 @@
 #include "storage/FileStorage.h"
 
+#ifndef _WIN32
+#include <cerrno>
+#include <sys/stat.h>
+#endif
+
 #include <iomanip>
 #include <limits>
 #include <random>
@@ -41,6 +46,18 @@ FileStorage::FileStorage(std::filesystem::path root) {
     }
     for (int attempt = 0; attempt < 32; ++attempt) {
         auto candidate = root / randomName();
+#ifndef _WIN32
+        // Restrict access from creation, even under a permissive process umask.
+        if (::mkdir(candidate.c_str(), S_IRWXU) != 0) {
+            const int error = errno;
+            if (error == EEXIST)
+                continue;
+            throw std::filesystem::filesystem_error("mkdir", candidate,
+                                                   std::error_code(error, std::generic_category()));
+        }
+        directory_ = std::move(candidate);
+        return;
+#else
         if (std::filesystem::create_directory(candidate)) {
             try {
                 std::filesystem::permissions(candidate, std::filesystem::perms::owner_all);
@@ -52,6 +69,7 @@ FileStorage::FileStorage(std::filesystem::path root) {
             directory_ = std::move(candidate);
             return;
         }
+#endif
     }
     throw std::runtime_error("Could not allocate a unique storage directory");
 }

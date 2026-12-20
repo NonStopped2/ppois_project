@@ -5,3 +5,24 @@
 .DS_Store
 .env
 __pycache__/
+/tools/math/node_modules/
+
+# Local credentials, model weights and private OCR runs
+.env.*
+!.env.example
+*.pem
+*.key
+.venv/
+*.onnx
+*.onnx.data
+*.pt
+*.safetensors
+/ocr-local-check/
+/test-slides/
+/models/
+/runs/
+/*.pdf
+/*.zip
+/*.jpg
+/*.jpeg
+/*.png
